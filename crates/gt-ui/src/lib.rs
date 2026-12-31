@@ -213,6 +213,7 @@ pub struct GlassTubeApp {
     loaded_pages: HashSet<String>,
 
     pub window_chrome: WindowChromeHandle,
+    #[allow(dead_code)]
     nav_tx: Sender<WindowNavEvent>,
     nav_rx: Receiver<WindowNavEvent>,
 
