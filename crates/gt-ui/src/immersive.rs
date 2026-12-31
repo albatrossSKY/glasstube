@@ -796,8 +796,8 @@ fn paint_visualizer(app: &GlassTubeApp, ui: &mut Ui, r: Rect) {
                 1.0,
                 grid_col,
             );
-            for i in 0..n {
-                let v = app.audio_telemetry.waveform[i].clamp(-1.0, 1.0);
+            for (i, sample) in app.audio_telemetry.waveform.iter().enumerate() {
+                let v = sample.clamp(-1.0, 1.0);
                 let x = r.min.x + pad_x + i as f32 * step;
                 let y = mid_y - v * amp;
                 let t = i as f32 / (n.max(2) - 1) as f32;

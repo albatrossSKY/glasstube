@@ -101,8 +101,8 @@ impl SpectrumAnalyzer {
             let hi = f1.clamp(lo + 1, half);
 
             let mut max_mag = 0.0f32;
-            for k in lo..hi {
-                let mag = self.buffer[k].norm() / (FFT_SIZE as f32 * 0.35);
+            for bin in &self.buffer[lo..hi] {
+                let mag = bin.norm() / (FFT_SIZE as f32 * 0.35);
                 if mag > max_mag {
                     max_mag = mag;
                 }

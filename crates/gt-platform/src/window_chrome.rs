@@ -54,11 +54,10 @@ impl WindowChromeHandle {
         let prev = self
             .fullscreen
             .swap(enable, std::sync::atomic::Ordering::Relaxed);
-        if prev == enable {
-            return;
-        }
+        #[cfg(not(target_os = "windows"))]
+        let _ = prev;
         #[cfg(target_os = "windows")]
-        if self.hwnd != 0 {
+        if prev != enable && self.hwnd != 0 {
             use std::mem::size_of;
             use windows_sys::Win32::Foundation::{HWND, RECT};
             use windows_sys::Win32::Graphics::Gdi::{

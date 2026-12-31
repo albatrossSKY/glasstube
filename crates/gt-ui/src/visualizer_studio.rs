@@ -54,9 +54,7 @@ impl VisualizerStudioState {
     /// Releases cached `rust-glass` GPU texture handles after a graphics device reset.
     pub fn on_images_lost(&mut self) {
         self.frame_image_id = None;
-        for slot in &mut self.thumb_ids {
-            *slot = None;
-        }
+        self.thumb_ids.fill(None);
     }
 
     pub fn ensure_engine(&mut self, initial_preset_id: &str) -> &mut VisualizerEngine {
