@@ -550,20 +550,13 @@ fn show_player_bar(app: &mut GlassTubeApp, ctx: &mut Context, bar_rect: Rect) {
 
                 ui.space(10.0);
 
-                let (title_chars, sub_chars) = if bar_rect.width() < 740.0 {
-                    (16, 16)
-                } else if bar_rect.width() < 1120.0 {
-                    (22, 20)
-                } else {
-                    (32, 32)
-                };
                 let nothing_playing = app.config.language.str_nothing_playing();
                 let (track_title, full_title, track_sub, full_sub, track_vid, track_liked) =
                     match &app.active_track {
                         Some(t) => (
-                            truncate_str(&t.title, title_chars),
                             t.title.clone(),
-                            truncate_str(&t.subtitle, sub_chars),
+                            t.title.clone(),
+                            t.subtitle.clone(),
                             t.subtitle.clone(),
                             t.video_id.clone(),
                             t.like_rating == LikeRating::Like,
@@ -608,73 +601,121 @@ fn show_player_bar(app: &mut GlassTubeApp, ctx: &mut Context, bar_rect: Rect) {
                     ),
                 };
 
-                // Track info & extended interactive seek scrub bar with live sliding timestamp
+                // Track info & extended interactive seek scrub bar with live sliding timestamp.
+                // Every row inside `Fill` is bounded to the floored `fill_w` with pixel-exact
+                // text truncation so layout settles cleanly across all OS fonts (Segoe UI, SF Pro, DejaVu).
                 Fill::new().min(100.0).max(760.0).show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        let t_r = ui.strong(&track_title);
+                    let fill_w = ui.available_width().clamp(80.0, 740.0).floor();
+                    let ab_label = if (app.playback.ab_loop_start_ms.is_some()
+                        || app.playback.ab_loop_end_ms.is_some())
+                        && bar_rect.width() >= 760.0
+                        && fill_w >= 260.0
+                    {
+                        let a_str = app
+                            .playback
+                            .ab_loop_start_ms
+                            .map(format_ms)
+                            .unwrap_or_else(|| "0:00".into());
+                        let b_str = app
+                            .playback
+                            .ab_loop_end_ms
+                            .map(format_ms)
+                            .unwrap_or_else(|| "…".into());
+                        Some(format!("A–B {a_str}–{b_str} ×"))
+                    } else {
+                        None
+                    };
+                    let spd_label = if ((app.sound_lab.speed - 1.0).abs() > 0.02
+                        || dur_ms >= 600_000)
+                        && bar_rect.width() >= 720.0
+                        && fill_w >= 200.0
+                    {
+                        Some(
+                            format!("{:.2}×", app.sound_lab.speed)
+                                .replace(".00×", "×")
+                                .replace(".50×", ".5×"),
+                        )
+                    } else {
+                        None
+                    };
+
+                    if ab_label.is_none() && spd_label.is_none() {
+                        let t_r = ui.allocate_response(vec2(fill_w, 18.0), Sense::Hover);
+                        let t_layout =
+                            ui.layout_text(&track_title, &TextStyle::new(13.5).truncate(fill_w));
+                        let fg = ui.surface.text_color();
+                        ui.painter().text(
+                            vec2(t_r.rect.min.x, t_r.rect.center().y - t_layout.size.y * 0.5),
+                            &t_layout,
+                            fg,
+                        );
                         if !full_title.is_empty() {
                             show_full_text_tooltip(ui, &t_r, &full_title);
                         }
-                        ui.spacer();
-                        // Clickable compact A-B Loop indicator pill when loop markers are active
-                        if (app.playback.ab_loop_start_ms.is_some()
-                            || app.playback.ab_loop_end_ms.is_some())
-                            && bar_rect.width() >= 760.0
-                        {
-                            let a_str = app
-                                .playback
-                                .ab_loop_start_ms
-                                .map(format_ms)
-                                .unwrap_or_else(|| "0:00".into());
-                            let b_str = app
-                                .playback
-                                .ab_loop_end_ms
-                                .map(format_ms)
-                                .unwrap_or_else(|| "…".into());
-                            let ab_label = format!("A–B {a_str}–{b_str} ×");
-                            let ab_r = player_badge_pill(ui, "ab_loop_pill", &ab_label, true);
-                            show_full_text_tooltip(ui, &ab_r, "Click to clear A–B section loop");
-                            if ab_r.clicked() {
-                                app.send_command(AppCommand::SetAbLoop {
-                                    start_ms: None,
-                                    end_ms: None,
-                                });
-                            }
-                            ui.space(6.0);
-                        }
-                        // Quick Podcast/Mix speed cycle pill when speed != 1.0 or long-form track (>= 10 min)
-                        if ((app.sound_lab.speed - 1.0).abs() > 0.02 || dur_ms >= 600_000)
-                            && bar_rect.width() >= 720.0
-                        {
-                            let spd_label = format!("{:.2}×", app.sound_lab.speed)
-                                .replace(".00×", "×")
-                                .replace(".50×", ".5×");
-                            let spd_r =
-                                player_badge_pill(ui, "speed_cycle_pill", &spd_label, false);
-                            show_full_text_tooltip(
-                                ui,
-                                &spd_r,
-                                "Cycle playback speed (1× → 1.25× → 1.5× → 2×)",
+                    } else {
+                        let pill_style = TextStyle::new(11.0);
+                        let ab_w = ab_label
+                            .as_deref()
+                            .map(|lbl| ui.layout_text(lbl, &pill_style).size.x.ceil() + 18.0 + 8.0)
+                            .unwrap_or(0.0);
+                        let spd_w = spd_label
+                            .as_deref()
+                            .map(|lbl| ui.layout_text(lbl, &pill_style).size.x.ceil() + 18.0 + 8.0)
+                            .unwrap_or(0.0);
+                        let title_w = (fill_w - ab_w - spd_w).max(40.0).floor();
+                        ui.horizontal(|ui| {
+                            let t_r = ui.allocate_response(vec2(title_w, 18.0), Sense::Hover);
+                            let t_layout = ui
+                                .layout_text(&track_title, &TextStyle::new(13.5).truncate(title_w));
+                            let fg = ui.surface.text_color();
+                            ui.painter().text(
+                                vec2(t_r.rect.min.x, t_r.rect.center().y - t_layout.size.y * 0.5),
+                                &t_layout,
+                                fg,
                             );
-                            if spd_r.clicked() {
-                                let next_spd = if app.sound_lab.speed < 1.15 {
-                                    1.25
-                                } else if app.sound_lab.speed < 1.40 {
-                                    1.5
-                                } else if app.sound_lab.speed < 1.85 {
-                                    2.0
-                                } else {
-                                    1.0
-                                };
-                                app.sound_lab.speed = next_spd;
-                                app.sound_lab.preserve_pitch = (next_spd - 1.0).abs() > 0.02;
-                                app.push_sound_lab();
+                            if !full_title.is_empty() {
+                                show_full_text_tooltip(ui, &t_r, &full_title);
                             }
-                        }
-                    });
+                            if let Some(ref lbl) = ab_label {
+                                let ab_r = player_badge_pill(ui, "ab_loop_pill", lbl, true);
+                                show_full_text_tooltip(
+                                    ui,
+                                    &ab_r,
+                                    "Click to clear A–B section loop",
+                                );
+                                if ab_r.clicked() {
+                                    app.send_command(AppCommand::SetAbLoop {
+                                        start_ms: None,
+                                        end_ms: None,
+                                    });
+                                }
+                            }
+                            if let Some(ref lbl) = spd_label {
+                                let spd_r = player_badge_pill(ui, "speed_cycle_pill", lbl, false);
+                                show_full_text_tooltip(
+                                    ui,
+                                    &spd_r,
+                                    "Cycle playback speed (1× → 1.25× → 1.5× → 2×)",
+                                );
+                                if spd_r.clicked() {
+                                    let next_spd = if app.sound_lab.speed < 1.15 {
+                                        1.25
+                                    } else if app.sound_lab.speed < 1.40 {
+                                        1.5
+                                    } else if app.sound_lab.speed < 1.85 {
+                                        2.0
+                                    } else {
+                                        1.0
+                                    };
+                                    app.sound_lab.speed = next_spd;
+                                    app.sound_lab.preserve_pitch = (next_spd - 1.0).abs() > 0.02;
+                                    app.push_sound_lab();
+                                }
+                            }
+                        });
+                    }
                     if bar_rect.width() >= 560.0 {
-                        let sub_avail = ui.available_width().max(80.0);
-                        let sub_r = ui.allocate_response(vec2(sub_avail, 15.0), Sense::Hover);
+                        let sub_r = ui.allocate_response(vec2(fill_w, 15.0), Sense::Hover);
                         let time_str = if bar_rect.width() >= 620.0 {
                             format!("{} / {}", format_ms(display_pos_ms), format_ms(dur_ms))
                         } else {
@@ -687,7 +728,7 @@ fn show_player_bar(app: &mut GlassTubeApp, ctx: &mut Context, bar_rect: Rect) {
                             None
                         };
                         let time_w = time_layout.as_ref().map(|l| l.size.x + 10.0).unwrap_or(0.0);
-                        let sub_max = (sub_avail - time_w).max(24.0);
+                        let sub_max = (fill_w - time_w).max(24.0);
                         let sub_layout =
                             ui.layout_text(&track_sub, &TextStyle::new(11.5).truncate(sub_max));
                         let cap_col = ui.surface.secondary_color();
@@ -716,8 +757,7 @@ fn show_player_bar(app: &mut GlassTubeApp, ctx: &mut Context, bar_rect: Rect) {
                             show_full_text_tooltip(ui, &sub_r, &full_sub);
                         }
                     }
-                    let seek_w = ui.available_width().clamp(80.0, 740.0).floor();
-                    let r = ui.add(Slider::new(&mut frac, 0.0..=1.0).width(seek_w));
+                    let r = ui.add(Slider::new(&mut frac, 0.0..=1.0).width(fill_w));
                     ui.ctx.access_label(r.id, "Playback Position");
 
                     let track_span = (r.rect.width() - 37.0).max(1.0);
@@ -892,7 +932,7 @@ fn show_player_bar(app: &mut GlassTubeApp, ctx: &mut Context, bar_rect: Rect) {
                 }
 
                 // Floating Mini-Player & Desktop Floating Lyrics companion toggles
-                if bar_rect.width() >= 1120.0 {
+                if bar_rect.width() >= 1240.0 {
                     let mini_btn = if app.mini_player_open {
                         Button::new("Mini").small().prominent()
                     } else {
