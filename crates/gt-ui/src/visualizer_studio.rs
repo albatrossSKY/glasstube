@@ -686,18 +686,55 @@ fn show_center_canvas_stage(
         .corner(Corner::Radius(14.0))
         .padding(8.0)
         .show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.strong(&preset_name);
-                ui.space(8.0);
-                ui.caption(&truncate_str(&preset_sub, 38));
-                ui.spacer();
-                let metrics = if bpm > 40.0 {
-                    format!("{bpm:.0} BPM · {fps:.0} FPS · {backend}")
+            let avail_w = ui.available_width().max(120.0);
+            let row_r = ui.allocate(vec2(avail_w, 24.0));
+            let title_style = TextStyle::new(13.0).truncate((avail_w * 0.42).max(90.0));
+            let title_layout = ui.layout_text(&preset_name, &title_style);
+            let metrics = if bpm > 40.0 {
+                format!("{bpm:.0} BPM · {fps:.0} FPS · {backend}")
+            } else {
+                format!("{fps:.0} FPS · {backend}")
+            };
+            let meta_style = TextStyle::new(11.5).truncate((avail_w * 0.48).max(90.0));
+            let meta_layout = ui.layout_text(&metrics, &meta_style);
+
+            let sub_layout = if avail_w >= 540.0 {
+                let sub_max = (avail_w - title_layout.size.x - meta_layout.size.x - 36.0).max(0.0);
+                if sub_max >= 80.0 {
+                    Some(ui.layout_text(&preset_sub, &TextStyle::new(11.5).truncate(sub_max)))
                 } else {
-                    format!("{fps:.0} FPS · {backend}")
-                };
-                ui.caption(&truncate_str(&metrics, 34));
-            });
+                    None
+                }
+            } else {
+                None
+            };
+
+            let mut p = ui.painter();
+            let title_x = row_r.min.x + 4.0;
+            p.text(
+                vec2(title_x, row_r.center().y - title_layout.size.y * 0.5),
+                &title_layout,
+                Color::WHITE.alpha(0.95),
+            );
+            if let Some(sl) = sub_layout {
+                p.text(
+                    vec2(
+                        title_x + title_layout.size.x + 12.0,
+                        row_r.center().y - sl.size.y * 0.5,
+                    ),
+                    &sl,
+                    Color::WHITE.alpha(0.62),
+                );
+            }
+            p.text(
+                vec2(
+                    (row_r.max.x - meta_layout.size.x - 4.0)
+                        .max(title_x + title_layout.size.x + 8.0),
+                    row_r.center().y - meta_layout.size.y * 0.5,
+                ),
+                &meta_layout,
+                Color::WHITE.alpha(0.68),
+            );
         });
 }
 

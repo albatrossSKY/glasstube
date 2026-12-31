@@ -550,8 +550,13 @@ fn show_player_bar(app: &mut GlassTubeApp, ctx: &mut Context, bar_rect: Rect) {
 
                 ui.space(10.0);
 
-                let title_chars = if bar_rect.width() < 740.0 { 16 } else { 34 };
-                let sub_chars = if bar_rect.width() < 740.0 { 18 } else { 36 };
+                let (title_chars, sub_chars) = if bar_rect.width() < 740.0 {
+                    (16, 16)
+                } else if bar_rect.width() < 1120.0 {
+                    (22, 20)
+                } else {
+                    (32, 32)
+                };
                 let nothing_playing = app.config.language.str_nothing_playing();
                 let (track_title, full_title, track_sub, full_sub, track_vid, track_liked) =
                     match &app.active_track {
@@ -668,20 +673,48 @@ fn show_player_bar(app: &mut GlassTubeApp, ctx: &mut Context, bar_rect: Rect) {
                         }
                     });
                     if bar_rect.width() >= 560.0 {
-                        ui.horizontal(|ui| {
-                            let s_r = ui.caption(&track_sub);
-                            if !full_sub.is_empty() {
-                                show_full_text_tooltip(ui, &s_r, &full_sub);
+                        let sub_avail = ui.available_width().max(80.0);
+                        let sub_r = ui.allocate_response(vec2(sub_avail, 15.0), Sense::Hover);
+                        let time_str = if bar_rect.width() >= 620.0 {
+                            format!("{} / {}", format_ms(display_pos_ms), format_ms(dur_ms))
+                        } else {
+                            String::new()
+                        };
+                        let cap_style = TextStyle::new(11.5);
+                        let time_layout = if !time_str.is_empty() {
+                            Some(ui.layout_text(&time_str, &cap_style))
+                        } else {
+                            None
+                        };
+                        let time_w = time_layout.as_ref().map(|l| l.size.x + 10.0).unwrap_or(0.0);
+                        let sub_max = (sub_avail - time_w).max(24.0);
+                        let sub_layout =
+                            ui.layout_text(&track_sub, &TextStyle::new(11.5).truncate(sub_max));
+                        let cap_col = ui.surface.secondary_color();
+                        {
+                            let mut p = ui.painter();
+                            p.text(
+                                vec2(
+                                    sub_r.rect.min.x,
+                                    sub_r.rect.center().y - sub_layout.size.y * 0.5,
+                                ),
+                                &sub_layout,
+                                cap_col,
+                            );
+                            if let Some(tl) = time_layout {
+                                p.text(
+                                    vec2(
+                                        (sub_r.rect.max.x - tl.size.x).max(sub_r.rect.min.x),
+                                        sub_r.rect.center().y - tl.size.y * 0.5,
+                                    ),
+                                    &tl,
+                                    cap_col,
+                                );
                             }
-                            if bar_rect.width() >= 620.0 {
-                                ui.spacer();
-                                ui.caption(&format!(
-                                    "{} / {}",
-                                    format_ms(display_pos_ms),
-                                    format_ms(dur_ms)
-                                ));
-                            }
-                        });
+                        }
+                        if !full_sub.is_empty() {
+                            show_full_text_tooltip(ui, &sub_r, &full_sub);
+                        }
                     }
                     let seek_w = ui.available_width().clamp(80.0, 740.0).floor();
                     let r = ui.add(Slider::new(&mut frac, 0.0..=1.0).width(seek_w));
@@ -918,7 +951,7 @@ fn show_player_bar(app: &mut GlassTubeApp, ctx: &mut Context, bar_rect: Rect) {
                     } else if bar_rect.width() >= 1120.0 {
                         136.0
                     } else {
-                        148.0
+                        124.0
                     };
                     let vol = ui.add(Slider::new(&mut app.config.volume, 0.0..=1.0).width(vol_w));
                     ui.ctx.access_label(vol.id, "Volume");
