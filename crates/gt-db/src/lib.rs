@@ -5,10 +5,10 @@ use std::str::FromStr;
 use anyhow::{Context, Result};
 use chrono::{DateTime, Datelike, Duration, NaiveDate, Timelike, Utc};
 use gt_core::{
-    AccountProfile, AudioCodec, LocalTrack, MediaItem, MediaKind, OfflineCacheEntry,
-    PendingScrobble, RecapPeriod, RecapReport, Shelf, SmartPlaylist, SmartPlaylistRule,
-    SoundLabState, TopArtistStat, TopTrackStat, TrackAnalysis, TrackOverride,
-    default_smart_playlists,
+    AccountProfile, AlarmSourceKind, AudioCodec, LocalTrack, MediaItem, MediaKind,
+    OfflineCacheEntry, PendingScrobble, RecapPeriod, RecapReport, Shelf, SmartPlaylist,
+    SmartPlaylistRule, SoundLabState, TopArtistStat, TopTrackStat, TrackAnalysis, TrackOverride,
+    WakeAlarm, default_smart_playlists,
 };
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{Row, SqlitePool};
@@ -1175,6 +1175,122 @@ impl Database {
         }
         Ok(out)
     }
+
+    // --- Milestone 18: Wake-Up Alarms ---
+
+    /// Lists all saved Wake-Up Alarms ordered by local clock time (`hour`, `minute`).
+    pub async fn list_alarms(&self) -> Result<Vec<WakeAlarm>> {
+        let rows = sqlx::query(
+            "SELECT id, label, enabled, hour, minute, days_mask, source_kind, source_id,
+                    source_title, fade_in_secs, target_volume, shuffle
+             FROM wake_alarms
+             ORDER BY hour ASC, minute ASC, id ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+
+        Ok(rows
+            .into_iter()
+            .map(|r| WakeAlarm {
+                id: r.get(0),
+                label: r.get(1),
+                enabled: r.get::<i64, _>(2) != 0,
+                hour: (r.get::<i64, _>(3).clamp(0, 23)) as u8,
+                minute: (r.get::<i64, _>(4).clamp(0, 59)) as u8,
+                days_mask: (r.get::<i64, _>(5) & 0x7F) as u8,
+                source_kind: AlarmSourceKind::from_db_str(&r.get::<String, _>(6)),
+                source_id: r.get(7),
+                source_title: r.get(8),
+                fade_in_secs: (r.get::<i64, _>(9).clamp(5, 300)) as u16,
+                target_volume: (r.get::<f64, _>(10) as f32).clamp(0.10, 1.0),
+                shuffle: r.get::<i64, _>(11) != 0,
+            })
+            .collect())
+    }
+
+    /// Inserts a new Wake-Up Alarm (when `alarm.id <= 0`) or updates an existing alarm, returning its ID.
+    pub async fn upsert_alarm(&self, alarm: &WakeAlarm) -> Result<i64> {
+        let now = Utc::now().timestamp();
+        let label = if alarm.label.trim().is_empty() {
+            "Wake-Up Alarm"
+        } else {
+            alarm.label.trim()
+        };
+        let hour = i64::from(alarm.hour.min(23));
+        let minute = i64::from(alarm.minute.min(59));
+        let days_mask = i64::from(alarm.days_mask & 0x7F);
+        let fade_in_secs = i64::from(alarm.fade_in_secs.clamp(5, 300));
+        let target_vol = f64::from(alarm.target_volume.clamp(0.10, 1.0));
+
+        if alarm.id > 0 {
+            sqlx::query(
+                "UPDATE wake_alarms
+                 SET label = ?, enabled = ?, hour = ?, minute = ?, days_mask = ?,
+                     source_kind = ?, source_id = ?, source_title = ?,
+                     fade_in_secs = ?, target_volume = ?, shuffle = ?, updated_at = ?
+                 WHERE id = ?",
+            )
+            .bind(label)
+            .bind(i64::from(alarm.enabled))
+            .bind(hour)
+            .bind(minute)
+            .bind(days_mask)
+            .bind(alarm.source_kind.as_db_str())
+            .bind(alarm.source_id.trim())
+            .bind(alarm.source_title.trim())
+            .bind(fade_in_secs)
+            .bind(target_vol)
+            .bind(i64::from(alarm.shuffle))
+            .bind(now)
+            .bind(alarm.id)
+            .execute(&self.pool)
+            .await?;
+            Ok(alarm.id)
+        } else {
+            let res = sqlx::query(
+                "INSERT INTO wake_alarms
+                    (label, enabled, hour, minute, days_mask, source_kind, source_id,
+                     source_title, fade_in_secs, target_volume, shuffle, updated_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(label)
+            .bind(i64::from(alarm.enabled))
+            .bind(hour)
+            .bind(minute)
+            .bind(days_mask)
+            .bind(alarm.source_kind.as_db_str())
+            .bind(alarm.source_id.trim())
+            .bind(alarm.source_title.trim())
+            .bind(fade_in_secs)
+            .bind(target_vol)
+            .bind(i64::from(alarm.shuffle))
+            .bind(now)
+            .execute(&self.pool)
+            .await?;
+            Ok(res.last_insert_rowid())
+        }
+    }
+
+    /// Toggles an existing Wake-Up Alarm on or off.
+    pub async fn set_alarm_enabled(&self, id: i64, enabled: bool) -> Result<()> {
+        let now = Utc::now().timestamp();
+        sqlx::query("UPDATE wake_alarms SET enabled = ?, updated_at = ? WHERE id = ?")
+            .bind(i64::from(enabled))
+            .bind(now)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Deletes a saved Wake-Up Alarm by ID.
+    pub async fn delete_alarm(&self, id: i64) -> Result<()> {
+        sqlx::query("DELETE FROM wake_alarms WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -1394,5 +1510,51 @@ mod tests {
         .expect("listen");
         let artists = db.top_listened_artists(5).await.expect("top artists");
         assert_eq!(artists, vec!["Daft Punk".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn milestone18_wake_alarms_crud_roundtrip() {
+        let db = Database::open_in_memory().await.expect("in-memory db");
+        assert!(db.list_alarms().await.expect("empty").is_empty());
+
+        let mut alarm = WakeAlarm {
+            id: 0,
+            label: "Weekday Coffee".into(),
+            enabled: true,
+            hour: 6,
+            minute: 45,
+            days_mask: 0b001_1111,
+            source_kind: AlarmSourceKind::Playlist,
+            source_id: "VLPL_MORNING".into(),
+            source_title: "Morning Acoustic".into(),
+            fade_in_secs: 60,
+            target_volume: 0.75,
+            shuffle: true,
+        };
+        let id = db.upsert_alarm(&alarm).await.expect("insert alarm");
+        assert!(id > 0);
+
+        let list = db.list_alarms().await.expect("list alarms");
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, id);
+        assert_eq!(list[0].time_string(), "06:45");
+        assert_eq!(list[0].days_summary(), "Weekdays");
+        assert!(list[0].matches_local_time(6, 45, 0)); // Monday
+        assert!(!list[0].matches_local_time(6, 45, 6)); // Sunday
+
+        db.set_alarm_enabled(id, false).await.expect("disable");
+        let disabled = db.list_alarms().await.expect("list after disable");
+        assert!(!disabled[0].enabled);
+
+        alarm.id = id;
+        alarm.hour = 8;
+        alarm.minute = 15;
+        alarm.enabled = true;
+        db.upsert_alarm(&alarm).await.expect("update alarm");
+        let updated = db.list_alarms().await.expect("list after update");
+        assert_eq!(updated[0].time_string(), "08:15");
+
+        db.delete_alarm(id).await.expect("delete alarm");
+        assert!(db.list_alarms().await.expect("after delete").is_empty());
     }
 }

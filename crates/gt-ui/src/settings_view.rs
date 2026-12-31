@@ -1,6 +1,6 @@
 use gt_core::{
-    AccentPreset, AppCommand, AudioQuality, AuthStatus, GlassThemePreset, GpuQualityMode, Language,
-    ListDensity, ThemeMode,
+    AccentPreset, AlarmSourceKind, AppCommand, AudioQuality, AuthStatus, GlassThemePreset,
+    GpuQualityMode, Language, LibraryTab, ListDensity, ThemeMode, WakeAlarm,
 };
 use rust_glass::prelude::*;
 
@@ -771,6 +771,265 @@ pub(crate) fn show_settings_page(app: &mut GlassTubeApp, ui: &mut Ui) {
             ui.caption(
                 "Privacy guarantee: Copy Diagnostics automatically strips cookies, auth tokens, pairing PINs, LAN IPs, and signed stream URLs.",
             );
+        }
+    });
+
+    ui.space(14.0);
+    show_wake_alarms_section(app, ui);
+}
+
+fn show_wake_alarms_section(app: &mut GlassTubeApp, ui: &mut Ui) {
+    section(ui, "Wake-Up Alarms (Partner to Sleep Timer)", |ui| {
+        ui.horizontal(|ui| {
+            ui.caption(
+                "Automatically start a playlist or station at a set local time with a smooth volume fade-in (works while minimized to System Tray).",
+            );
+            ui.spacer();
+            if ui
+                .prominent_button(if app.show_alarm_editor {
+                    "Close Editor"
+                } else {
+                    "+ New Alarm"
+                })
+                .clicked()
+            {
+                if !app.show_alarm_editor {
+                    app.alarm_draft = WakeAlarm::default();
+                }
+                app.show_alarm_editor = !app.show_alarm_editor;
+            }
+        });
+
+        if app.alarms.is_empty() && !app.show_alarm_editor {
+            ui.space(6.0);
+            ui.caption("No Wake-Up Alarms scheduled yet. Click \"+ New Alarm\" to create one.");
+        } else {
+            let alarms = app.alarms.clone();
+            for alarm in alarms {
+                ui.space(8.0);
+                ui.card(|ui| {
+                    ui.horizontal(|ui| {
+                        let mut enabled = alarm.enabled;
+                        if ui
+                            .toggle(
+                                &mut enabled,
+                                &format!("{}  ·  {}", alarm.time_string(), alarm.label),
+                            )
+                            .changed
+                        {
+                            app.send_command(AppCommand::ToggleAlarm {
+                                id: alarm.id,
+                                enabled,
+                            });
+                        }
+                        ui.spacer();
+                        if ui.button("Test Fade-In").clicked() {
+                            app.send_command(AppCommand::TestAlarm(alarm.id));
+                        }
+                        if ui.button("Edit").clicked() {
+                            app.alarm_draft = alarm.clone();
+                            app.show_alarm_editor = true;
+                        }
+                        if ui.button("Delete").clicked() {
+                            app.send_command(AppCommand::DeleteAlarm(alarm.id));
+                        }
+                    });
+                    let src_desc = if alarm.source_title.trim().is_empty() {
+                        alarm.source_kind.label().to_string()
+                    } else {
+                        format!("{}: {}", alarm.source_kind.label(), alarm.source_title)
+                    };
+                    ui.caption(&format!(
+                        "{}  •  {}  •  Fade-in {}s → {:.0}%{}",
+                        alarm.days_summary(),
+                        src_desc,
+                        alarm.fade_in_secs,
+                        alarm.target_volume * 100.0,
+                        if alarm.shuffle { "  •  Shuffle" } else { "" },
+                    ));
+                });
+            }
+        }
+
+        if app.show_alarm_editor {
+            ui.space(10.0);
+            ui.card(|ui| {
+                ui.strong(if app.alarm_draft.id == 0 {
+                    "New Wake-Up Alarm"
+                } else {
+                    "Edit Wake-Up Alarm"
+                });
+                ui.space(6.0);
+
+                ui.horizontal(|ui| {
+                    ui.caption("Label");
+                    Fill::new().min(140.0).max(260.0).show(ui, |ui| {
+                        ui.add(TextEdit::new(&mut app.alarm_draft.label).hint("Morning Wake-Up"));
+                    });
+                    ui.space(10.0);
+                    ui.strong(&app.alarm_draft.time_string());
+                    if ui.button("-1h").clicked() {
+                        app.alarm_draft.hour = (app.alarm_draft.hour + 23) % 24;
+                    }
+                    if ui.button("+1h").clicked() {
+                        app.alarm_draft.hour = (app.alarm_draft.hour + 1) % 24;
+                    }
+                    if ui.button("-5m").clicked() {
+                        app.alarm_draft.minute = (app.alarm_draft.minute + 55) % 60;
+                    }
+                    if ui.button("+5m").clicked() {
+                        app.alarm_draft.minute = (app.alarm_draft.minute + 5) % 60;
+                    }
+                    if ui.button("+1m").clicked() {
+                        app.alarm_draft.minute = (app.alarm_draft.minute + 1) % 60;
+                    }
+                });
+
+                ui.space(6.0);
+                ui.horizontal(|ui| {
+                    ui.caption("Repeat");
+                    const DAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+                    for (idx, day) in DAYS.iter().enumerate() {
+                        let bit = 1u8 << idx;
+                        let active = (app.alarm_draft.days_mask & bit) != 0;
+                        let clicked = if active {
+                            ui.prominent_button(day).clicked()
+                        } else {
+                            ui.button(day).clicked()
+                        };
+                        if clicked {
+                            app.alarm_draft.days_mask ^= bit;
+                        }
+                    }
+                    ui.space(6.0);
+                    if ui.button("Weekdays").clicked() {
+                        app.alarm_draft.days_mask = 0b001_1111;
+                    }
+                    if ui.button("Every Day").clicked() {
+                        app.alarm_draft.days_mask = 0x7F;
+                    }
+                    if ui.button("Once").clicked() {
+                        app.alarm_draft.days_mask = 0;
+                    }
+                });
+
+                ui.space(6.0);
+                ui.horizontal(|ui| {
+                    ui.caption("Source");
+                    for kind in AlarmSourceKind::ALL {
+                        let clicked = if app.alarm_draft.source_kind == kind {
+                            ui.prominent_button(kind.label()).clicked()
+                        } else {
+                            ui.button(kind.label()).clicked()
+                        };
+                        if clicked {
+                            app.alarm_draft.source_kind = kind;
+                        }
+                    }
+                });
+
+                if app.alarm_draft.source_kind == AlarmSourceKind::Playlist {
+                    ui.space(6.0);
+                    let playlists: Vec<(String, String)> = app
+                        .library_feeds
+                        .get(&LibraryTab::Playlists)
+                        .map(|f| {
+                            f.shelves
+                                .iter()
+                                .flat_map(|s| s.items.iter())
+                                .filter_map(|it| {
+                                    it.browse_id.clone().map(|bid| (bid, it.title.clone()))
+                                })
+                                .take(8)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if !playlists.is_empty() {
+                        ScrollArea::horizontal()
+                            .id("alarm_playlist_picks")
+                            .height(40.0)
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    for (bid, title) in &playlists {
+                                        let sel = app.alarm_draft.source_id == *bid;
+                                        let clicked = if sel {
+                                            ui.prominent_button(title).clicked()
+                                        } else {
+                                            ui.button(title).clicked()
+                                        };
+                                        if clicked {
+                                            app.alarm_draft.source_id = bid.clone();
+                                            app.alarm_draft.source_title = title.clone();
+                                        }
+                                    }
+                                });
+                            });
+                    }
+                    Fill::new().min(200.0).max(420.0).show(ui, |ui| {
+                        let r = ui.add(
+                            TextEdit::new(&mut app.alarm_draft.source_id)
+                                .hint("Playlist Browse ID (e.g. VLPL...)"),
+                        );
+                        if r.changed && app.alarm_draft.source_title.is_empty() {
+                            app.alarm_draft.source_title = app.alarm_draft.source_id.clone();
+                        }
+                    });
+                } else if app.alarm_draft.source_kind == AlarmSourceKind::SearchRadio {
+                    ui.space(6.0);
+                    Fill::new().min(200.0).max(420.0).show(ui, |ui| {
+                        let r = ui.add(
+                            TextEdit::new(&mut app.alarm_draft.source_id)
+                                .hint("Song, artist, or mood query (e.g. Morning Chill Acoustic)"),
+                        );
+                        if r.changed {
+                            app.alarm_draft.source_title = app.alarm_draft.source_id.clone();
+                        }
+                    });
+                }
+
+                ui.space(6.0);
+                ui.horizontal(|ui| {
+                    ui.caption("Fade-In");
+                    for secs in [15u16, 30, 45, 90, 180] {
+                        let lbl = format!("{secs}s");
+                        let clicked = if app.alarm_draft.fade_in_secs == secs {
+                            ui.prominent_button(&lbl).clicked()
+                        } else {
+                            ui.button(&lbl).clicked()
+                        };
+                        if clicked {
+                            app.alarm_draft.fade_in_secs = secs;
+                        }
+                    }
+                    ui.space(10.0);
+                    ui.caption(&format!(
+                        "Target Volume ({:.0}%)",
+                        app.alarm_draft.target_volume * 100.0
+                    ));
+                    ui.add(
+                        Slider::new(&mut app.alarm_draft.target_volume, 0.15..=1.0).width(140.0),
+                    );
+                });
+
+                ui.space(6.0);
+                ui.horizontal(|ui| {
+                    ui.toggle(&mut app.alarm_draft.shuffle, "Shuffle playlist");
+                    ui.spacer();
+                    if ui.button("Cancel").clicked() {
+                        app.show_alarm_editor = false;
+                    }
+                    if ui.prominent_button("Save Alarm").clicked() {
+                        let mut to_save = app.alarm_draft.clone();
+                        if to_save.source_kind == AlarmSourceKind::CurrentQueue {
+                            to_save.source_title = "Current Queue".into();
+                        } else if to_save.source_title.trim().is_empty() {
+                            to_save.source_title = to_save.source_id.clone();
+                        }
+                        app.send_command(AppCommand::SaveAlarm(to_save));
+                        app.show_alarm_editor = false;
+                    }
+                });
+            });
         }
     });
 }

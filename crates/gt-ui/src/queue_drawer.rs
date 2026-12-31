@@ -83,6 +83,23 @@ pub fn show_queue_drawer(app: &mut GlassTubeApp, ctx: &mut Context, drawer_rect:
                 }
             });
 
+            // Wake-Up Alarm partner strip
+            ui.space(4.0);
+            ui.horizontal(|ui| {
+                let next_alarm_label = app
+                    .alarms
+                    .iter()
+                    .find(|a| a.enabled)
+                    .map(|a| format!("Wake Alarm {} · {}", a.time_string(), a.days_summary()))
+                    .unwrap_or_else(|| "Wake Alarm Off".to_string());
+                ui.caption(&next_alarm_label);
+                ui.spacer();
+                if ui.button("Alarms").clicked() {
+                    app.show_alarm_editor = true;
+                    app.navigate_to(gt_core::NavSection::Settings);
+                }
+            });
+
             // YouTube Music "Up Next" Radio Tuning Chips (All, Familiar, Discover, Deep Cuts...)
             if !app.queue.radio_chips.is_empty() {
                 ui.space(8.0);

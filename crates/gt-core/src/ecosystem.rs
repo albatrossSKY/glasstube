@@ -188,3 +188,140 @@ pub struct UpdateInfo {
     pub release_url: String,
     pub summary: String,
 }
+
+/// Source played when a Wake-Up Alarm fires.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AlarmSourceKind {
+    /// Plays a chosen YouTube Music playlist (`source_id` = playlist browse ID).
+    #[default]
+    Playlist,
+    /// Searches YouTube Music for `source_id` (song/artist/mood query) and starts song radio.
+    SearchRadio,
+    /// Resumes or starts the current Up Next queue.
+    CurrentQueue,
+}
+
+impl AlarmSourceKind {
+    pub const ALL: [AlarmSourceKind; 3] = [
+        AlarmSourceKind::Playlist,
+        AlarmSourceKind::SearchRadio,
+        AlarmSourceKind::CurrentQueue,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            AlarmSourceKind::Playlist => "Playlist",
+            AlarmSourceKind::SearchRadio => "Station / Search",
+            AlarmSourceKind::CurrentQueue => "Current Queue",
+        }
+    }
+
+    pub fn as_db_str(self) -> &'static str {
+        match self {
+            AlarmSourceKind::Playlist => "playlist",
+            AlarmSourceKind::SearchRadio => "search_radio",
+            AlarmSourceKind::CurrentQueue => "current_queue",
+        }
+    }
+
+    pub fn from_db_str(s: &str) -> Self {
+        match s {
+            "search_radio" => AlarmSourceKind::SearchRadio,
+            "current_queue" => AlarmSourceKind::CurrentQueue,
+            _ => AlarmSourceKind::Playlist,
+        }
+    }
+}
+
+/// Persistent Wake-Up Alarm that starts chosen music at a local time with smooth volume fade-in.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WakeAlarm {
+    pub id: i64,
+    pub label: String,
+    pub enabled: bool,
+    /// Local 24-hour clock hour (`0..=23`).
+    pub hour: u8,
+    /// Local clock minute (`0..=59`).
+    pub minute: u8,
+    /// Weekday repeat bitmask: bit 0 = Mon, bit 1 = Tue, ..., bit 6 = Sun (`0` = one-shot).
+    pub days_mask: u8,
+    pub source_kind: AlarmSourceKind,
+    /// Playlist browse ID (`VL...`), search query, or empty for current queue.
+    pub source_id: String,
+    /// Human-readable display title for the chosen playlist/station.
+    pub source_title: String,
+    /// Smooth volume fade-in ramp duration in seconds (`5..=300`).
+    pub fade_in_secs: u16,
+    /// Target peak playback volume (`0.10..=1.0`).
+    pub target_volume: f32,
+    pub shuffle: bool,
+}
+
+impl Default for WakeAlarm {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            label: "Morning Wake-Up".to_string(),
+            enabled: true,
+            hour: 7,
+            minute: 0,
+            days_mask: 0b001_1111, // Mon–Fri
+            source_kind: AlarmSourceKind::SearchRadio,
+            source_id: "Morning Chill Acoustic".to_string(),
+            source_title: "Morning Chill Acoustic".to_string(),
+            fade_in_secs: 45,
+            target_volume: 0.80,
+            shuffle: true,
+        }
+    }
+}
+
+impl WakeAlarm {
+    /// Formats `HH:MM` in 24-hour local time.
+    pub fn time_string(&self) -> String {
+        format!("{:02}:{:02}", self.hour.min(23), self.minute.min(59))
+    }
+
+    /// Returns `true` if this enabled alarm should fire at `(hour, minute, weekday_mon0)`.
+    /// `weekday_mon0` is `0` for Monday through `6` for Sunday.
+    pub fn matches_local_time(&self, hour: u8, minute: u8, weekday_mon0: u8) -> bool {
+        if !self.enabled || self.hour != hour || self.minute != minute {
+            return false;
+        }
+        if self.days_mask == 0 {
+            true
+        } else {
+            (self.days_mask & (1u8 << (weekday_mon0 % 7))) != 0
+        }
+    }
+
+    /// Human-readable summary of repeat days (`Every day`, `Weekdays`, `Weekends`, `Once`, or day list).
+    pub fn days_summary(&self) -> String {
+        match self.days_mask & 0x7F {
+            0 => "Once".to_string(),
+            0x7F => "Every day".to_string(),
+            0b001_1111 => "Weekdays".to_string(),
+            0b110_0000 => "Weekends".to_string(),
+            mask => {
+                const NAMES: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+                NAMES
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, name)| ((mask & (1 << i)) != 0).then_some(*name))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            }
+        }
+    }
+}
+
+/// Live UI banner state while a Wake-Up Alarm is actively fading in or snoozed.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ActiveAlarmState {
+    pub alarm_id: i64,
+    pub label: String,
+    pub source_title: String,
+    pub fade_progress: f32,
+    pub snoozed_until_label: Option<String>,
+}

@@ -16,6 +16,123 @@ impl BackendState {
     /// Playlist Importer, Release Radar, Desktop Companions, and Phone LAN Remote commands.
     /// Returns `true` when the application should terminate (`AppCommand::QuitApp`).
     pub(crate) async fn handle_system_or_playback(&mut self, cmd: AppCommand) -> bool {
+        // --- Milestone 18: Wake-Up Alarm commands ---
+        match cmd {
+            AppCommand::LoadAlarms => {
+                if let Some(db) = &self.db
+                    && let Ok(list) = db.list_alarms().await
+                {
+                    self.alarm_scheduler.set_alarms(list.clone());
+                    emit(&self.event_tx, &self.waker, AppEvent::AlarmsLoaded(list));
+                }
+                false
+            }
+            AppCommand::SaveAlarm(alarm) => {
+                if let Some(db) = &self.db {
+                    match db.upsert_alarm(&alarm).await {
+                        Ok(_) => {
+                            if let Ok(list) = db.list_alarms().await {
+                                self.alarm_scheduler.set_alarms(list.clone());
+                                emit(&self.event_tx, &self.waker, AppEvent::AlarmsLoaded(list));
+                            }
+                            emit(
+                                &self.event_tx,
+                                &self.waker,
+                                AppEvent::Toast {
+                                    message: format!(
+                                        "Saved Wake-Up Alarm \"{}\" for {}",
+                                        alarm.label,
+                                        alarm.time_string()
+                                    ),
+                                    is_error: false,
+                                },
+                            );
+                        }
+                        Err(err) => {
+                            emit(
+                                &self.event_tx,
+                                &self.waker,
+                                AppEvent::Toast {
+                                    message: format!("Could not save alarm: {err}"),
+                                    is_error: true,
+                                },
+                            );
+                        }
+                    }
+                }
+                false
+            }
+            AppCommand::ToggleAlarm { id, enabled } => {
+                if let Some(db) = &self.db {
+                    let _ = db.set_alarm_enabled(id, enabled).await;
+                    if let Ok(list) = db.list_alarms().await {
+                        self.alarm_scheduler.set_alarms(list.clone());
+                        emit(&self.event_tx, &self.waker, AppEvent::AlarmsLoaded(list));
+                    }
+                }
+                false
+            }
+            AppCommand::DeleteAlarm(id) => {
+                if let Some(db) = &self.db {
+                    let _ = db.delete_alarm(id).await;
+                    if let Ok(list) = db.list_alarms().await {
+                        self.alarm_scheduler.set_alarms(list.clone());
+                        emit(&self.event_tx, &self.waker, AppEvent::AlarmsLoaded(list));
+                    }
+                }
+                false
+            }
+            AppCommand::TestAlarm(id) => {
+                if let Some(alarm) = self
+                    .alarm_scheduler
+                    .alarms
+                    .iter()
+                    .find(|a| a.id == id)
+                    .cloned()
+                {
+                    self.trigger_wake_alarm(alarm);
+                }
+                false
+            }
+            AppCommand::SnoozeAlarm { minutes } => {
+                self.playback
+                    .set_playing(false, self.current_session.as_ref());
+                self.alarm_fade_done = false;
+                let state = self.alarm_scheduler.snooze(minutes);
+                emit(
+                    &self.event_tx,
+                    &self.waker,
+                    AppEvent::ActiveAlarmUpdated(state),
+                );
+                emit(
+                    &self.event_tx,
+                    &self.waker,
+                    AppEvent::Toast {
+                        message: format!("Wake-Up Alarm snoozed for {minutes} min."),
+                        is_error: false,
+                    },
+                );
+                false
+            }
+            AppCommand::DismissAlarm { stop_playback } => {
+                self.alarm_scheduler.dismiss();
+                self.alarm_fade_done = false;
+                if stop_playback {
+                    self.playback
+                        .set_playing(false, self.current_session.as_ref());
+                }
+                emit(
+                    &self.event_tx,
+                    &self.waker,
+                    AppEvent::ActiveAlarmUpdated(None),
+                );
+                false
+            }
+            other => self.handle_system_or_playback_inner(other).await,
+        }
+    }
+
+    async fn handle_system_or_playback_inner(&mut self, cmd: AppCommand) -> bool {
         let Self {
             db,
             http,

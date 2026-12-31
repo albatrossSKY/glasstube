@@ -26,8 +26,9 @@ pub use dsp::{
     SoundLabState, TrackAnalysis, TrackOverride,
 };
 pub use ecosystem::{
-    DeepLinkAction, IntegrationConfig, IntegrationStatus, JamPeer, JamRoomState, PendingScrobble,
-    RecapPeriod, RecapReport, TopArtistStat, TopTrackStat, UpdateInfo,
+    ActiveAlarmState, AlarmSourceKind, DeepLinkAction, IntegrationConfig, IntegrationStatus,
+    JamPeer, JamRoomState, PendingScrobble, RecapPeriod, RecapReport, TopArtistStat, TopTrackStat,
+    UpdateInfo, WakeAlarm,
 };
 pub use events::{AppCommand, AppEvent, PlaybackHealthReport, RemoteServerStatus};
 pub use i18n::{GpuQualityMode, Language};

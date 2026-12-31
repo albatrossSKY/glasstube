@@ -9,8 +9,9 @@ use gt_audio::EngineEvent;
 use gt_auth::{AuthError, SessionStore, verify_and_discover_accounts};
 use gt_config::AppPaths;
 use gt_core::{
-    AppCommand, AppEvent, AudioQuality, AuthSession, AuthStatus, DetailPage, IntegrationConfig,
-    IntegrationStatus, PlaybackStatus, RemoteServerStatus, SearchFilter,
+    AlarmSourceKind, AppCommand, AppEvent, AudioQuality, AuthSession, AuthStatus, DetailPage,
+    IntegrationConfig, IntegrationStatus, PlaybackStatus, RemoteServerStatus, SearchFilter,
+    WakeAlarm,
 };
 use gt_db::Database;
 use gt_innertube::InnerTubeClient;
@@ -24,6 +25,7 @@ use parking_lot::Mutex;
 use tokio::sync::Semaphore;
 use tracing::{error, info, warn};
 
+use crate::alarms::AlarmScheduler;
 use crate::companions::{build_control_bus_snapshot, child_is_alive, kill_child};
 use crate::emit;
 use crate::playback::PlaybackController;
@@ -73,6 +75,8 @@ pub(crate) struct BackendState {
     pub(crate) desktop_lyrics_child: Option<Child>,
     pub(crate) lyrics_click_through: bool,
     pub(crate) remote_server: Option<RemoteServerHandle>,
+    pub(crate) alarm_scheduler: AlarmScheduler,
+    pub(crate) alarm_fade_done: bool,
     pub(crate) cmd_tx_internal: tokio::sync::mpsc::UnboundedSender<AppCommand>,
     pub(crate) event_tx: mpsc::Sender<AppEvent>,
     pub(crate) waker: SharedWaker,
@@ -334,6 +338,14 @@ pub(crate) async fn run_backend_loop(cfg: BackendStartConfig) {
         }
     }
 
+    let mut alarm_scheduler = AlarmScheduler::default();
+    if let Some(d) = &db
+        && let Ok(saved_alarms) = d.list_alarms().await
+    {
+        alarm_scheduler.set_alarms(saved_alarms.clone());
+        emit(&event_tx, &waker, AppEvent::AlarmsLoaded(saved_alarms));
+    }
+
     let mut state = BackendState {
         db,
         http,
@@ -356,6 +368,8 @@ pub(crate) async fn run_backend_loop(cfg: BackendStartConfig) {
         desktop_lyrics_child: None,
         lyrics_click_through: false,
         remote_server,
+        alarm_scheduler,
+        alarm_fade_done: false,
         cmd_tx_internal,
         event_tx,
         waker,
@@ -366,7 +380,16 @@ pub(crate) async fn run_backend_loop(cfg: BackendStartConfig) {
 
     loop {
         tokio::select! {
-            _ = bus_ticker.tick(), if state.control_bus.is_some() => {
+            _ = bus_ticker.tick(), if state.control_bus.is_some() || (state.alarm_scheduler.is_fading() && !state.alarm_fade_done) => {
+                if state.alarm_scheduler.is_fading()
+                    && !state.alarm_fade_done
+                    && let Some((vol, _st, done)) = state.alarm_scheduler.tick_fade()
+                {
+                    state.playback.set_volume(vol);
+                    if done {
+                        state.alarm_fade_done = true;
+                    }
+                }
                 if let Some(bus) = &state.control_bus {
                     let snap = build_control_bus_snapshot(&state.playback, state.lyrics_click_through);
                     bus.publish(snap).await;
@@ -511,6 +534,33 @@ impl BackendState {
         }
 
         self.playback.tick_sleep_timer();
+
+        // Milestone 18: Poll Wake-Up Alarms (works even while minimized to System Tray).
+        let (due_alarms, disabled_oneshots) = self.alarm_scheduler.poll_due(chrono::Local::now());
+        if !disabled_oneshots.is_empty() {
+            if let Some(db) = &self.db {
+                for id in disabled_oneshots {
+                    let _ = db.set_alarm_enabled(id, false).await;
+                }
+            }
+            emit(
+                &self.event_tx,
+                &self.waker,
+                AppEvent::AlarmsLoaded(self.alarm_scheduler.alarms.clone()),
+            );
+        }
+        for alarm in due_alarms {
+            self.trigger_wake_alarm(alarm);
+        }
+        if self.alarm_scheduler.is_fading()
+            && let Some((_vol, ui_state, _done)) = self.alarm_scheduler.tick_fade()
+        {
+            emit(
+                &self.event_tx,
+                &self.waker,
+                AppEvent::ActiveAlarmUpdated(Some(ui_state)),
+            );
+        }
         let current_item = self.playback.current_media_item().cloned();
         let snap = self.playback.current_snapshot().clone();
         self.os_media.update_playback(current_item.as_ref(), &snap);
@@ -597,6 +647,82 @@ impl BackendState {
             OsMediaEvent::Stop => self.playback.stop_playback(),
             OsMediaEvent::SeekToMs(ms) => self.playback.seek_to_ms(ms),
             OsMediaEvent::Raise => emit(&self.event_tx, &self.waker, AppEvent::ShowMainWindow),
+        }
+    }
+
+    pub(crate) fn trigger_wake_alarm(&mut self, alarm: WakeAlarm) {
+        if self.playback.current_snapshot().muted {
+            self.playback.toggle_mute();
+        }
+        self.playback.set_volume(0.04);
+        self.alarm_fade_done = false;
+        let ui_state = self.alarm_scheduler.start_fade(alarm.clone());
+        emit(
+            &self.event_tx,
+            &self.waker,
+            AppEvent::ActiveAlarmUpdated(Some(ui_state)),
+        );
+        emit(
+            &self.event_tx,
+            &self.waker,
+            AppEvent::Toast {
+                message: format!(
+                    "Wake-Up Alarm: {} — fading in over {}s",
+                    alarm.label, alarm.fade_in_secs
+                ),
+                is_error: false,
+            },
+        );
+
+        match alarm.source_kind {
+            AlarmSourceKind::CurrentQueue => {
+                self.playback
+                    .set_playing(true, self.current_session.as_ref());
+            }
+            AlarmSourceKind::Playlist if !alarm.source_id.trim().is_empty() => {
+                let api = Arc::clone(&self.innertube);
+                let tx_internal = self.cmd_tx_internal.clone();
+                let browse_id = alarm.source_id.clone();
+                let shuffle = alarm.shuffle;
+                tokio::spawn(async move {
+                    if let Ok(detail) = api.browse_detail(&browse_id, None, None).await {
+                        let items: Vec<_> = detail
+                            .tracks
+                            .into_iter()
+                            .filter(|t| t.video_id.is_some())
+                            .collect();
+                        if !items.is_empty() {
+                            let _ = tx_internal.send(AppCommand::PlayTrackList {
+                                items,
+                                start_index: 0,
+                                shuffle,
+                            });
+                            return;
+                        }
+                    }
+                    let _ = tx_internal.send(AppCommand::TogglePlayPause);
+                });
+            }
+            _ => {
+                let query = if alarm.source_id.trim().is_empty() {
+                    "Morning Chill Acoustic".to_string()
+                } else {
+                    alarm.source_id.clone()
+                };
+                let api = Arc::clone(&self.innertube);
+                let tx_internal = self.cmd_tx_internal.clone();
+                tokio::spawn(async move {
+                    if let Ok(page) = api.search(&query, SearchFilter::Songs, None).await
+                        && let Some(item) = page
+                            .shelves
+                            .into_iter()
+                            .flat_map(|s| s.items)
+                            .find(|i| i.video_id.is_some())
+                    {
+                        let _ = tx_internal.send(AppCommand::PlayTrack(item));
+                    }
+                });
+            }
         }
     }
 

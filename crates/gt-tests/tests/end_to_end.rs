@@ -1339,6 +1339,71 @@ fn milestone17_playback_health_banner_and_diagnostics_e2e() {
     assert!(app.last_playback_error.is_some());
 }
 
+#[test]
+fn milestone18_wake_up_alarm_editor_and_banner_e2e() {
+    let (cmd_tx, _cmd_rx) = mpsc::channel::<AppCommand>();
+    let (event_tx, event_rx) = mpsc::channel::<AppEvent>();
+    let waker: SharedWaker = Arc::new(Mutex::new(None));
+
+    let mut app = GlassTubeApp::new(
+        AppConfig::default(),
+        None,
+        AuthStatus::GuestPreview,
+        cmd_tx,
+        event_rx,
+        waker,
+    );
+
+    event_tx
+        .send(AppEvent::AlarmsLoaded(vec![gt_core::WakeAlarm {
+            id: 1,
+            label: "Morning Jazz".into(),
+            enabled: true,
+            hour: 7,
+            minute: 15,
+            days_mask: 0b001_1111,
+            source_kind: gt_core::AlarmSourceKind::SearchRadio,
+            source_id: "Morning Jazz Coffee".into(),
+            source_title: "Morning Jazz Coffee".into(),
+            fade_in_secs: 45,
+            target_volume: 0.78,
+            shuffle: true,
+        }]))
+        .expect("send alarms");
+    event_tx
+        .send(AppEvent::ActiveAlarmUpdated(Some(
+            gt_core::ActiveAlarmState {
+                alarm_id: 1,
+                label: "Morning Jazz".into(),
+                source_title: "Morning Jazz Coffee".into(),
+                fade_progress: 0.45,
+                snoozed_until_label: None,
+            },
+        )))
+        .expect("send active alarm");
+
+    let mut ctx = Context::new();
+    app.setup(&mut ctx);
+    let frame = FrameInfo::default();
+    let mut t = 0.0;
+
+    app.show_queue = true;
+    app.show_alarm_editor = true;
+    app.navigate_to(NavSection::Settings);
+    for _ in 0..8 {
+        t += 0.016;
+        ctx.begin_frame(vec2(1280.0, 820.0), 1.0, t, &[]);
+        app.update(&mut ctx, &frame);
+        ctx.end_frame();
+    }
+    assert!(
+        !ctx.wants_relayout(),
+        "Settings Wake-Up Alarm editor + active alarm banner + Queue partner strip must settle with zero flicker"
+    );
+    assert_eq!(app.alarms.len(), 1);
+    assert!(app.active_alarm.is_some());
+}
+
 #[tokio::test]
 #[ignore = "live YouTube network probe run by scheduled playback-health workflow"]
 async fn playback_health_live_probe() {

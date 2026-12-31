@@ -194,6 +194,40 @@ pub fn show_main_shell(app: &mut GlassTubeApp, ctx: &mut Context) {
                     .id("main_page_scroll")
                     .insets(22.0, bottom_inset)
                     .show(ui, |ui| {
+                        if let Some(active_alarm) = app.active_alarm.clone() {
+                            ui.card(|ui| {
+                                ui.horizontal(|ui| {
+                                    let status_txt = match &active_alarm.snoozed_until_label {
+                                        Some(until) => format!(
+                                            "Wake-Up Alarm Snoozed: {} (until {until})",
+                                            active_alarm.label
+                                        ),
+                                        None => format!(
+                                            "Wake-Up Alarm: {} • {} (Fade-in {:.0}%)",
+                                            active_alarm.label,
+                                            active_alarm.source_title,
+                                            active_alarm.fade_progress * 100.0
+                                        ),
+                                    };
+                                    ui.strong(&status_txt);
+                                    ui.spacer();
+                                    if ui.button("Snooze 9m").clicked() {
+                                        app.send_command(AppCommand::SnoozeAlarm { minutes: 9 });
+                                    }
+                                    if ui.prominent_button("Keep Playing").clicked() {
+                                        app.send_command(AppCommand::DismissAlarm {
+                                            stop_playback: false,
+                                        });
+                                    }
+                                    if ui.button("Stop").clicked() {
+                                        app.send_command(AppCommand::DismissAlarm {
+                                            stop_playback: true,
+                                        });
+                                    }
+                                });
+                            });
+                            ui.space(10.0);
+                        }
                         if let Some(ref err_msg) = app.playback.last_error.clone()
                             && !app.playback_error_dismissed
                         {

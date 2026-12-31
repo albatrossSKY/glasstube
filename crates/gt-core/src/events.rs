@@ -1,11 +1,11 @@
 use crate::{
-    AccountProfile, ArtworkPayload, AudioQuality, AudioTelemetry, AuthStatus, DetailPage,
-    DislikeStats, FeedPage, ImportPreviewState, IntegrationConfig, IntegrationStatus, JamRoomState,
-    LibraryTab, LikeRating, LocalTrack, LyricsDocument, MediaItem, MediaMode, OfflineCacheEntry,
-    OfflineCacheStats, PlaybackSnapshot, PlaylistPrivacy, QueueState, RecapPeriod, RecapReport,
-    SearchFilter, SearchPage, Shelf, SmartPlaylist, SmartPlaylistRule, SoundLabState,
-    SponsorSegment, TrackAnalysis, TrackChapter, TrackComment, TrackOverride, UpdateInfo,
-    VideoFramePayload, VideoVariant,
+    AccountProfile, ActiveAlarmState, ArtworkPayload, AudioQuality, AudioTelemetry, AuthStatus,
+    DetailPage, DislikeStats, FeedPage, ImportPreviewState, IntegrationConfig, IntegrationStatus,
+    JamRoomState, LibraryTab, LikeRating, LocalTrack, LyricsDocument, MediaItem, MediaMode,
+    OfflineCacheEntry, OfflineCacheStats, PlaybackSnapshot, PlaylistPrivacy, QueueState,
+    RecapPeriod, RecapReport, SearchFilter, SearchPage, Shelf, SmartPlaylist, SmartPlaylistRule,
+    SoundLabState, SponsorSegment, TrackAnalysis, TrackChapter, TrackComment, TrackOverride,
+    UpdateInfo, VideoFramePayload, VideoVariant, WakeAlarm,
 };
 
 /// Commands sent from the `rust-glass` UI thread to the background Tokio runtime.
@@ -263,6 +263,25 @@ pub enum AppCommand {
     // --- Milestone 17: Playback Health Check & Diagnostics ---
     /// Resolves a real public YouTube audio stream and probes its HTTP range + container header.
     RunPlaybackHealthCheck,
+
+    // --- Milestone 18: Wake-Up Alarm ---
+    LoadAlarms,
+    SaveAlarm(WakeAlarm),
+    ToggleAlarm {
+        id: i64,
+        enabled: bool,
+    },
+    DeleteAlarm(i64),
+    /// Immediately triggers an alarm with its smooth volume fade-in for previewing.
+    TestAlarm(i64),
+    /// Pauses active alarm playback and schedules a fresh fade-in after `minutes` (default 9).
+    SnoozeAlarm {
+        minutes: u16,
+    },
+    /// Dismisses the active alarm banner; if `stop_playback` is true, also pauses playback.
+    DismissAlarm {
+        stop_playback: bool,
+    },
 }
 
 /// Live runtime status of the LAN Phone Web Remote & OBS Streamer Overlay HTTP/WS server.
@@ -451,4 +470,8 @@ pub enum AppEvent {
 
     // --- Milestone 17 Events ---
     PlaybackHealthUpdated(PlaybackHealthReport),
+
+    // --- Milestone 18 Events ---
+    AlarmsLoaded(Vec<WakeAlarm>),
+    ActiveAlarmUpdated(Option<ActiveAlarmState>),
 }

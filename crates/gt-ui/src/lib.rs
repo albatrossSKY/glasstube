@@ -24,14 +24,14 @@ use std::sync::mpsc::{self, Receiver, Sender};
 
 use gt_config::AppConfig;
 use gt_core::{
-    AccentPreset, AppCommand, AppEvent, AudioTelemetry, AuthStatus, DetailPage, DislikeStats,
-    DynamicPalette, FeedPage, GlassThemePreset, GpuQualityMode, ImportPreviewState,
+    AccentPreset, ActiveAlarmState, AppCommand, AppEvent, AudioTelemetry, AuthStatus, DetailPage,
+    DislikeStats, DynamicPalette, FeedPage, GlassThemePreset, GpuQualityMode, ImportPreviewState,
     IntegrationStatus, JamRoomState, LibraryTab, LikeRating, LocalTrack, LyricsDocument, MediaItem,
     MediaMode, NavSection, OfflineCacheEntry, OfflineCacheStats, PlaybackHealthReport,
     PlaybackSnapshot, PlaybackStatus, PlaylistPrivacy, QueueState, RecapPeriod, RecapReport,
     RemoteServerStatus, SearchFilter, SearchPage, Shelf, SmartPlaylist, SoundLabState,
     SponsorSegment, ThemeMode, TrackAnalysis, TrackChapter, TrackComment, UpdateInfo, VideoVariant,
-    VisualizerMode,
+    VisualizerMode, WakeAlarm,
 };
 use gt_platform::{
     CUSTOM_TITLE_BAR_HEIGHT, SystemTrayHandle, TrayAction, WindowChromeHandle, WindowNavEvent,
@@ -214,6 +214,12 @@ pub struct GlassTubeApp {
     pub last_playback_error: Option<String>,
     pub playback_error_dismissed: bool,
 
+    // Milestone 18: Wake-Up Alarm (partner to Sleep Timer)
+    pub alarms: Vec<WakeAlarm>,
+    pub active_alarm: Option<ActiveAlarmState>,
+    pub alarm_draft: WakeAlarm,
+    pub show_alarm_editor: bool,
+
     detail_stack: Vec<DetailPage>,
     nav_back: Vec<NavSnapshot>,
     nav_forward: Vec<NavSnapshot>,
@@ -370,6 +376,10 @@ impl GlassTubeApp {
             playback_health_loading: false,
             last_playback_error: None,
             playback_error_dismissed: false,
+            alarms: Vec::new(),
+            active_alarm: None,
+            alarm_draft: WakeAlarm::default(),
+            show_alarm_editor: false,
             detail_stack: Vec::new(),
             nav_back: Vec::new(),
             nav_forward: Vec::new(),
@@ -1338,6 +1348,14 @@ impl GlassTubeApp {
                 AppEvent::PlaybackHealthUpdated(report) => {
                     self.playback_health_loading = false;
                     self.playback_health = Some(report);
+                    ctx.request_relayout();
+                }
+                AppEvent::AlarmsLoaded(list) => {
+                    self.alarms = list;
+                    ctx.request_relayout();
+                }
+                AppEvent::ActiveAlarmUpdated(state) => {
+                    self.active_alarm = state;
                     ctx.request_relayout();
                 }
             }

@@ -1,3 +1,4 @@
+mod alarms;
 mod backend;
 mod commands_browse;
 mod commands_system;
