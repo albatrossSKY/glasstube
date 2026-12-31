@@ -1,0 +1,107 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Package (${{ matrix.artifact }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            artifact: glasstube-windows-x64
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            artifact: glasstube-linux-x64
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            artifact: glasstube-macos-arm64
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            artifact: glasstube-macos-x64
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libasound2-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libwayland-dev libx11-dev libxi-dev libxcursor-dev libxrandr-dev \
+            libvulkan1 libgtk-3-dev libwebkit2gtk-4.1-dev libsoup-3.0-dev \
+            libdbus-1-dev pkg-config dpkg-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo registry & build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary
+        run: cargo build --release --locked -p gt-app --target ${{ matrix.target }}
+
+      - name: Package Windows portable zip
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Compress-Archive -Path "target\${{ matrix.target }}\release\glasstube.exe", "README.md" -DestinationPath "dist\${{ matrix.artifact }}.zip" -Force
+
+      - name: Package Linux tar.gz and .deb
+        if: runner.os == 'Linux'
+        run: |
+          mkdir -p dist
+          VERSION="${GITHUB_REF_NAME#v}"
+          VERSION="${VERSION:-0.1.0}"
+          tar -czf "dist/${{ matrix.artifact }}.tar.gz" -C "target/${{ matrix.target }}/release" glasstube -C "../../../packaging/linux" glasstube.desktop
+          bash packaging/linux/build-deb.sh "$VERSION" amd64 "target/${{ matrix.target }}/release/glasstube"
+
+      - name: Package macOS .app bundle & .dmg
+        if: runner.os == 'macOS'
+        run: |
+          mkdir -p dist "GlassTube.app/Contents/MacOS" "GlassTube.app/Contents/Resources"
+          cp "target/${{ matrix.target }}/release/glasstube" "GlassTube.app/Contents/MacOS/glasstube"
+          chmod +x "GlassTube.app/Contents/MacOS/glasstube"
+          cp packaging/macos/Info.plist "GlassTube.app/Contents/Info.plist"
+          hdiutil create -volname "GlassTube" -srcfolder "GlassTube.app" -ov -format UDZO "dist/${{ matrix.artifact }}.dmg"
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/*
+
+  publish:
+    name: Publish GitHub Release & SHA-256 Checksums
+    needs: build
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-files
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: release-files
+        run: sha256sum * > SHA256SUMS.txt
+
+      - name: Publish Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release-files/*
+          generate_release_notes: true

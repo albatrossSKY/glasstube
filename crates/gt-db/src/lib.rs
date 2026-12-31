@@ -1,0 +1,1071 @@
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::Path;
+use std::str::FromStr;
+
+use anyhow::{Context, Result};
+use chrono::{DateTime, Datelike, Duration, NaiveDate, Timelike, Utc};
+use gt_core::{
+    AccountProfile, AudioCodec, LocalTrack, MediaItem, MediaKind, OfflineCacheEntry,
+    PendingScrobble, RecapPeriod, RecapReport, SmartPlaylist, SmartPlaylistRule, TopArtistStat,
+    TopTrackStat, TrackOverride, default_smart_playlists,
+};
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
+use sqlx::{Row, SqlitePool};
+
+/// Async SQLite database handle backing local metadata, accounts, overrides, and analytics.
+#[derive(Debug, Clone)]
+pub struct Database {
+    pool: SqlitePool,
+}
+
+impl Database {
+    /// Opens (or creates) a persistent SQLite database at `path` and runs all migrations.
+    pub async fn open(path: &Path) -> Result<Self> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("failed creating DB directory {}", parent.display()))?;
+        }
+        let opts = SqliteConnectOptions::new()
+            .filename(path)
+            .create_if_missing(true)
+            .journal_mode(SqliteJournalMode::Wal)
+            .synchronous(SqliteSynchronous::Normal)
+            .foreign_keys(true);
+
+        let pool = SqlitePoolOptions::new()
+            .max_connections(5)
+            .connect_with(opts)
+            .await
+            .with_context(|| format!("failed opening SQLite database at {}", path.display()))?;
+
+        let db = Self { pool };
+        db.migrate().await?;
+        Ok(db)
+    }
+
+    /// Opens an isolated in-memory SQLite database for automated testing.
+    pub async fn open_in_memory() -> Result<Self> {
+        let opts = SqliteConnectOptions::from_str("sqlite::memory:")?.foreign_keys(true);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(opts)
+            .await
+            .context("failed opening in-memory SQLite database")?;
+
+        let db = Self { pool };
+        db.migrate().await?;
+        Ok(db)
+    }
+
+    async fn migrate(&self) -> Result<()> {
+        sqlx::migrate!("./migrations")
+            .run(&self.pool)
+            .await
+            .context("failed running GlassTube SQLite migrations")?;
+        Ok(())
+    }
+
+    pub fn pool(&self) -> &SqlitePool {
+        &self.pool
+    }
+
+    /// Upserts a generic key/value pair into `kv_store`.
+    pub async fn set_kv(&self, key: &str, value: &str) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        sqlx::query(
+            "INSERT INTO kv_store (key, value, updated_at)
+             VALUES (?, ?, ?)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+        )
+        .bind(key)
+        .bind(value)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Fetches a generic key/value pair from `kv_store`.
+    pub async fn get_kv(&self, key: &str) -> Result<Option<String>> {
+        let row = sqlx::query("SELECT value FROM kv_store WHERE key = ?")
+            .bind(key)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row.map(|r| r.get::<String, _>(0)))
+    }
+
+    /// Replaces the cached list of discovered Google / Brand Accounts.
+    pub async fn save_accounts(&self, accounts: &[AccountProfile]) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("DELETE FROM accounts")
+            .execute(&mut *tx)
+            .await?;
+        let now = Utc::now().to_rfc3339();
+        for acc in accounts {
+            sqlx::query(
+                "INSERT INTO accounts
+                 (stable_id, name, handle, email, avatar_url, auth_user, page_id, is_brand_account, is_selected, updated_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(acc.stable_id())
+            .bind(&acc.name)
+            .bind(&acc.handle)
+            .bind(&acc.email)
+            .bind(&acc.avatar_url)
+            .bind(&acc.auth_user)
+            .bind(&acc.page_id)
+            .bind(i64::from(acc.is_brand_account))
+            .bind(i64::from(acc.is_selected))
+            .bind(&now)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Loads previously cached account profiles.
+    pub async fn list_accounts(&self) -> Result<Vec<AccountProfile>> {
+        let rows = sqlx::query(
+            "SELECT name, handle, email, avatar_url, auth_user, page_id, is_brand_account, is_selected
+             FROM accounts
+             ORDER BY is_selected DESC, name ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+
+        Ok(rows
+            .into_iter()
+            .map(|r| AccountProfile {
+                name: r.get(0),
+                handle: r.get(1),
+                email: r.get(2),
+                avatar_url: r.get(3),
+                auth_user: r.get(4),
+                page_id: r.get(5),
+                is_brand_account: r.get::<i64, _>(6) != 0,
+                is_selected: r.get::<i64, _>(7) != 0,
+            })
+            .collect())
+    }
+
+    /// Clears all cached accounts (called on Sign Out).
+    pub async fn clear_accounts(&self) -> Result<()> {
+        sqlx::query("DELETE FROM accounts")
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Records a search query in recent history (deduplicated, newest first).
+    pub async fn record_search(&self, query: &str) -> Result<()> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        let now = Utc::now().to_rfc3339();
+        sqlx::query(
+            "INSERT INTO search_history (query, searched_at)
+             VALUES (?, ?)
+             ON CONFLICT(query) DO UPDATE SET searched_at = excluded.searched_at",
+        )
+        .bind(trimmed)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Returns the most recent search queries.
+    pub async fn recent_searches(&self, limit: i64) -> Result<Vec<String>> {
+        let rows =
+            sqlx::query("SELECT query FROM search_history ORDER BY searched_at DESC LIMIT ?")
+                .bind(limit)
+                .fetch_all(&self.pool)
+                .await?;
+        Ok(rows.into_iter().map(|r| r.get(0)).collect())
+    }
+
+    /// Logs a played track into local SQLite `listening_history` for local analytics & recap.
+    pub async fn record_listen(
+        &self,
+        video_id: &str,
+        title: &str,
+        artist: &str,
+        album: Option<&str>,
+        duration_ms: Option<u64>,
+        played_ms: u64,
+    ) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        sqlx::query(
+            "INSERT INTO listening_history
+             (video_id, title, artist, album, duration_ms, played_ms, played_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(video_id)
+        .bind(title)
+        .bind(artist)
+        .bind(album)
+        .bind(duration_ms.map(|d| d as i64))
+        .bind(played_ms as i64)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Saves user-edited synced LRC lyrics for a track locally.
+    pub async fn save_custom_lyrics(&self, video_id: &str, lrc_text: &str) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        sqlx::query(
+            "INSERT INTO custom_lyrics (video_id, lrc_text, updated_at)
+             VALUES (?, ?, ?)
+             ON CONFLICT(video_id) DO UPDATE SET lrc_text = excluded.lrc_text, updated_at = excluded.updated_at",
+        )
+        .bind(video_id)
+        .bind(lrc_text)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Loads user-edited custom LRC lyrics for a track if saved locally.
+    pub async fn get_custom_lyrics(&self, video_id: &str) -> Result<Option<String>> {
+        let row = sqlx::query("SELECT lrc_text FROM custom_lyrics WHERE video_id = ?")
+            .bind(video_id)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row.map(|r| r.get::<String, _>(0)))
+    }
+
+    /// Saves per-track overrides (start/end trim, volume offset, EQ preset, speed, reverb).
+    pub async fn save_track_override(&self, ov: &TrackOverride) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        sqlx::query(
+            "INSERT INTO track_overrides
+             (video_id, custom_title, custom_artist, trim_start_ms, trim_end_ms, volume_db, eq_preset, speed, reverb, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(video_id) DO UPDATE SET
+                custom_title = excluded.custom_title,
+                custom_artist = excluded.custom_artist,
+                trim_start_ms = excluded.trim_start_ms,
+                trim_end_ms = excluded.trim_end_ms,
+                volume_db = excluded.volume_db,
+                eq_preset = excluded.eq_preset,
+                speed = excluded.speed,
+                reverb = excluded.reverb,
+                updated_at = excluded.updated_at",
+        )
+        .bind(&ov.video_id)
+        .bind(&ov.custom_title)
+        .bind(&ov.custom_artist)
+        .bind(ov.trim_start_ms.map(|v| v as i64))
+        .bind(ov.trim_end_ms.map(|v| v as i64))
+        .bind(ov.volume_db.map(f64::from))
+        .bind(&ov.eq_preset)
+        .bind(ov.speed.map(f64::from))
+        .bind(ov.reverb.map(f64::from))
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Loads per-track overrides for `video_id`, if any.
+    pub async fn get_track_override(&self, video_id: &str) -> Result<Option<TrackOverride>> {
+        let row = sqlx::query(
+            "SELECT video_id, custom_title, custom_artist, trim_start_ms, trim_end_ms, volume_db, eq_preset, speed, reverb
+             FROM track_overrides WHERE video_id = ?",
+        )
+        .bind(video_id)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        Ok(row.map(|r| TrackOverride {
+            video_id: r.get(0),
+            custom_title: r.get(1),
+            custom_artist: r.get(2),
+            trim_start_ms: r.get::<Option<i64>, _>(3).map(|v| v.max(0) as u64),
+            trim_end_ms: r.get::<Option<i64>, _>(4).map(|v| v.max(0) as u64),
+            volume_db: r.get::<Option<f64>, _>(5).map(|v| v as f32),
+            eq_preset: r.get(6),
+            speed: r.get::<Option<f64>, _>(7).map(|v| v as f32),
+            reverb: r.get::<Option<f64>, _>(8).map(|v| v as f32),
+        }))
+    }
+
+    /// Deletes saved per-track overrides for `video_id`.
+    pub async fn delete_track_override(&self, video_id: &str) -> Result<()> {
+        sqlx::query("DELETE FROM track_overrides WHERE video_id = ?")
+            .bind(video_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    // --- Milestone 6: Local Hi-Res Library, Offline Cache & Smart Playlists ---
+
+    /// Replaces the indexed local tracks catalog after a folder scan.
+    pub async fn replace_local_tracks(&self, tracks: &[LocalTrack]) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("DELETE FROM local_tracks")
+            .execute(&mut *tx)
+            .await?;
+        for t in tracks {
+            sqlx::query(
+                "INSERT INTO local_tracks
+                 (path, title, artist, album, duration_ms, codec, sample_rate_hz, bit_depth, bitrate_kbps, channels, file_size_bytes, is_lossless, modified_epoch)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(&t.path)
+            .bind(&t.title)
+            .bind(&t.artist)
+            .bind(&t.album)
+            .bind(t.duration_ms as i64)
+            .bind(codec_to_str(t.codec))
+            .bind(t.sample_rate_hz as i64)
+            .bind(t.bit_depth.map(i64::from))
+            .bind(t.bitrate_kbps.map(i64::from))
+            .bind(i64::from(t.channels))
+            .bind(t.file_size_bytes as i64)
+            .bind(i64::from(t.is_lossless))
+            .bind(t.modified_epoch)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Upserts a single local track (e.g., when dropped onto the window).
+    pub async fn upsert_local_track(&self, t: &LocalTrack) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO local_tracks
+             (path, title, artist, album, duration_ms, codec, sample_rate_hz, bit_depth, bitrate_kbps, channels, file_size_bytes, is_lossless, modified_epoch)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(path) DO UPDATE SET
+                title = excluded.title,
+                artist = excluded.artist,
+                album = excluded.album,
+                duration_ms = excluded.duration_ms,
+                codec = excluded.codec,
+                sample_rate_hz = excluded.sample_rate_hz,
+                bit_depth = excluded.bit_depth,
+                bitrate_kbps = excluded.bitrate_kbps,
+                channels = excluded.channels,
+                file_size_bytes = excluded.file_size_bytes,
+                is_lossless = excluded.is_lossless,
+                modified_epoch = excluded.modified_epoch",
+        )
+        .bind(&t.path)
+        .bind(&t.title)
+        .bind(&t.artist)
+        .bind(&t.album)
+        .bind(t.duration_ms as i64)
+        .bind(codec_to_str(t.codec))
+        .bind(t.sample_rate_hz as i64)
+        .bind(t.bit_depth.map(i64::from))
+        .bind(t.bitrate_kbps.map(i64::from))
+        .bind(i64::from(t.channels))
+        .bind(t.file_size_bytes as i64)
+        .bind(i64::from(t.is_lossless))
+        .bind(t.modified_epoch)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Returns all locally indexed audio files (lossless Hi-Res first, then artist/title).
+    pub async fn list_local_tracks(&self) -> Result<Vec<LocalTrack>> {
+        let rows = sqlx::query(
+            "SELECT path, title, artist, album, duration_ms, codec, sample_rate_hz, bit_depth, bitrate_kbps, channels, file_size_bytes, is_lossless, modified_epoch
+             FROM local_tracks
+             ORDER BY is_lossless DESC, artist ASC, title ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+
+        Ok(rows
+            .into_iter()
+            .map(|r| LocalTrack {
+                path: r.get(0),
+                title: r.get(1),
+                artist: r.get(2),
+                album: r.get(3),
+                duration_ms: r.get::<i64, _>(4).max(0) as u64,
+                codec: str_to_codec(&r.get::<String, _>(5)),
+                sample_rate_hz: r.get::<i64, _>(6).max(8000) as u32,
+                bit_depth: r.get::<Option<i64>, _>(7).map(|v| v as u16),
+                bitrate_kbps: r.get::<Option<i64>, _>(8).map(|v| v as u32),
+                channels: r.get::<i64, _>(9).max(1) as u16,
+                file_size_bytes: r.get::<i64, _>(10).max(0) as u64,
+                is_lossless: r.get::<i64, _>(11) != 0,
+                modified_epoch: r.get(12),
+            })
+            .collect())
+    }
+
+    /// Upserts an offline-cached audio stream record.
+    pub async fn upsert_offline_entry(&self, entry: &OfflineCacheEntry) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        sqlx::query(
+            "INSERT INTO offline_cache
+             (video_id, title, artist, file_path, codec, sample_rate_hz, bitrate_bps, size_bytes, pinned, last_accessed_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(video_id) DO UPDATE SET
+                title = excluded.title,
+                artist = excluded.artist,
+                file_path = excluded.file_path,
+                codec = excluded.codec,
+                sample_rate_hz = excluded.sample_rate_hz,
+                bitrate_bps = excluded.bitrate_bps,
+                size_bytes = excluded.size_bytes,
+                pinned = MAX(offline_cache.pinned, excluded.pinned),
+                last_accessed_at = excluded.last_accessed_at",
+        )
+        .bind(&entry.video_id)
+        .bind(&entry.title)
+        .bind(&entry.artist)
+        .bind(&entry.file_path)
+        .bind(codec_to_str(entry.codec))
+        .bind(entry.sample_rate_hz as i64)
+        .bind(entry.bitrate_bps as i64)
+        .bind(entry.size_bytes as i64)
+        .bind(i64::from(entry.pinned))
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn get_offline_entry(&self, video_id: &str) -> Result<Option<OfflineCacheEntry>> {
+        let row = sqlx::query(
+            "SELECT video_id, title, artist, file_path, codec, sample_rate_hz, bitrate_bps, size_bytes, pinned, last_accessed_at
+             FROM offline_cache WHERE video_id = ?",
+        )
+        .bind(video_id)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        Ok(row.map(|r| OfflineCacheEntry {
+            video_id: r.get(0),
+            title: r.get(1),
+            artist: r.get(2),
+            file_path: r.get(3),
+            codec: str_to_codec(&r.get::<String, _>(4)),
+            sample_rate_hz: r.get::<i64, _>(5).max(8000) as u32,
+            bitrate_bps: r.get::<i64, _>(6).max(0) as u32,
+            size_bytes: r.get::<i64, _>(7).max(0) as u64,
+            pinned: r.get::<i64, _>(8) != 0,
+            last_accessed_at: r.get(9),
+        }))
+    }
+
+    pub async fn touch_offline_entry(&self, video_id: &str) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        sqlx::query("UPDATE offline_cache SET last_accessed_at = ? WHERE video_id = ?")
+            .bind(now)
+            .bind(video_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn list_offline_entries(&self) -> Result<Vec<OfflineCacheEntry>> {
+        let rows = sqlx::query(
+            "SELECT video_id, title, artist, file_path, codec, sample_rate_hz, bitrate_bps, size_bytes, pinned, last_accessed_at
+             FROM offline_cache
+             ORDER BY pinned DESC, last_accessed_at DESC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+
+        Ok(rows
+            .into_iter()
+            .map(|r| OfflineCacheEntry {
+                video_id: r.get(0),
+                title: r.get(1),
+                artist: r.get(2),
+                file_path: r.get(3),
+                codec: str_to_codec(&r.get::<String, _>(4)),
+                sample_rate_hz: r.get::<i64, _>(5).max(8000) as u32,
+                bitrate_bps: r.get::<i64, _>(6).max(0) as u32,
+                size_bytes: r.get::<i64, _>(7).max(0) as u64,
+                pinned: r.get::<i64, _>(8) != 0,
+                last_accessed_at: r.get(9),
+            })
+            .collect())
+    }
+
+    pub async fn delete_offline_entry(&self, video_id: &str) -> Result<Option<String>> {
+        let existing = self.get_offline_entry(video_id).await?;
+        sqlx::query("DELETE FROM offline_cache WHERE video_id = ?")
+            .bind(video_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(existing.map(|e| e.file_path))
+    }
+
+    pub async fn save_smart_playlist(
+        &self,
+        id: &str,
+        name: &str,
+        rules: &[SmartPlaylistRule],
+    ) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        let json = serde_json::to_string(rules)?;
+        sqlx::query(
+            "INSERT INTO smart_playlists (id, name, rules_json, updated_at)
+             VALUES (?, ?, ?, ?)
+             ON CONFLICT(id) DO UPDATE SET name = excluded.name, rules_json = excluded.rules_json, updated_at = excluded.updated_at",
+        )
+        .bind(id)
+        .bind(name)
+        .bind(json)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn delete_smart_playlist(&self, id: &str) -> Result<()> {
+        sqlx::query("DELETE FROM smart_playlists WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Evaluates built-in + custom Smart Playlists live against `local_tracks` and `listening_history`.
+    pub async fn evaluate_smart_playlists(&self) -> Result<Vec<SmartPlaylist>> {
+        let mut playlists = default_smart_playlists();
+
+        let custom_rows = sqlx::query(
+            "SELECT id, name, rules_json FROM smart_playlists ORDER BY updated_at DESC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        for r in custom_rows {
+            let id: String = r.get(0);
+            let name: String = r.get(1);
+            let raw_rules: String = r.get(2);
+            if let Ok(rules) = serde_json::from_str::<Vec<SmartPlaylistRule>>(&raw_rules) {
+                playlists.push(SmartPlaylist {
+                    id,
+                    name,
+                    rules,
+                    matched_items: Vec::new(),
+                });
+            }
+        }
+
+        let local_tracks = self.list_local_tracks().await?;
+
+        for pl in &mut playlists {
+            let uses_history = pl.rules.iter().any(|r| {
+                matches!(
+                    r,
+                    SmartPlaylistRule::PlayedWithinDays(_) | SmartPlaylistRule::MinPlayCount(_)
+                )
+            });
+
+            if uses_history {
+                pl.matched_items = self.eval_history_rules(&pl.rules).await?;
+            } else {
+                pl.matched_items = local_tracks
+                    .iter()
+                    .filter(|t| matches_local_rules(t, &pl.rules))
+                    .map(LocalTrack::to_media_item)
+                    .collect();
+            }
+        }
+
+        Ok(playlists)
+    }
+
+    async fn eval_history_rules(&self, rules: &[SmartPlaylistRule]) -> Result<Vec<MediaItem>> {
+        let mut min_days: Option<u32> = None;
+        let mut min_plays: u32 = 1;
+        let mut artist_filter: Option<String> = None;
+        let mut title_filter: Option<String> = None;
+
+        for rule in rules {
+            match rule {
+                SmartPlaylistRule::PlayedWithinDays(d) => min_days = Some(*d),
+                SmartPlaylistRule::MinPlayCount(n) => min_plays = min_plays.max(*n),
+                SmartPlaylistRule::ArtistContains(s) => {
+                    artist_filter = Some(s.to_ascii_lowercase())
+                }
+                SmartPlaylistRule::TitleContains(s) => title_filter = Some(s.to_ascii_lowercase()),
+                _ => {}
+            }
+        }
+
+        let since_iso = min_days
+            .map(|d| (Utc::now() - Duration::days(i64::from(d))).to_rfc3339())
+            .unwrap_or_else(|| "1970-01-01T00:00:00Z".into());
+
+        let rows = sqlx::query(
+            "SELECT video_id, title, artist, COUNT(*) as plays
+             FROM listening_history
+             WHERE played_at >= ?
+             GROUP BY video_id
+             HAVING plays >= ?
+             ORDER BY plays DESC, MAX(played_at) DESC
+             LIMIT 100",
+        )
+        .bind(since_iso)
+        .bind(i64::from(min_plays))
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut items = Vec::new();
+        for r in rows {
+            let vid: String = r.get(0);
+            let title: String = r.get(1);
+            let artist: String = r.get(2);
+            let plays: i64 = r.get(3);
+
+            if let Some(af) = &artist_filter
+                && !artist.to_ascii_lowercase().contains(af)
+            {
+                continue;
+            }
+            if let Some(tf) = &title_filter
+                && !title.to_ascii_lowercase().contains(tf)
+            {
+                continue;
+            }
+
+            let thumb = (!vid.starts_with("local:"))
+                .then(|| format!("https://i.ytimg.com/vi/{vid}/hqdefault.jpg"));
+            items.push(MediaItem {
+                kind: MediaKind::Song,
+                title,
+                subtitle: format!("{artist} • {plays} plays"),
+                video_id: Some(vid),
+                thumbnail_url: thumb,
+                ..Default::default()
+            });
+        }
+        Ok(items)
+    }
+
+    // --- Milestone 7: Offline Scrobble Retry Queue & Always-On Local Recap ---
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn enqueue_scrobble(
+        &self,
+        service: &str,
+        artist: &str,
+        title: &str,
+        album: Option<&str>,
+        duration_secs: Option<u32>,
+        played_at_unix: i64,
+        last_error: Option<&str>,
+    ) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO scrobble_queue (service, artist, title, album, duration_secs, played_at_unix, attempts, last_error)
+             VALUES (?, ?, ?, ?, ?, ?, 1, ?)",
+        )
+        .bind(service)
+        .bind(artist)
+        .bind(title)
+        .bind(album)
+        .bind(duration_secs.map(i64::from))
+        .bind(played_at_unix)
+        .bind(last_error)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn list_pending_scrobbles(&self, limit: u32) -> Result<Vec<PendingScrobble>> {
+        let rows = sqlx::query(
+            "SELECT id, service, artist, title, album, duration_secs, played_at_unix, attempts, last_error
+             FROM scrobble_queue
+             ORDER BY played_at_unix ASC
+             LIMIT ?",
+        )
+        .bind(i64::from(limit))
+        .fetch_all(&self.pool)
+        .await?;
+
+        Ok(rows
+            .into_iter()
+            .map(|r| PendingScrobble {
+                id: r.get(0),
+                service: r.get(1),
+                artist: r.get(2),
+                title: r.get(3),
+                album: r.get(4),
+                duration_secs: r.get::<Option<i64>, _>(5).map(|v| v.max(0) as u32),
+                played_at_unix: r.get(6),
+                attempts: r.get::<i64, _>(7).max(0) as u32,
+                last_error: r.get(8),
+            })
+            .collect())
+    }
+
+    pub async fn delete_scrobble(&self, id: i64) -> Result<()> {
+        sqlx::query("DELETE FROM scrobble_queue WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn mark_scrobble_attempt(&self, id: i64, error: &str) -> Result<()> {
+        sqlx::query(
+            "UPDATE scrobble_queue SET attempts = attempts + 1, last_error = ? WHERE id = ?",
+        )
+        .bind(error)
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn pending_scrobble_count(&self) -> Result<usize> {
+        let row = sqlx::query("SELECT COUNT(*) FROM scrobble_queue")
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(row.get::<i64, _>(0).max(0) as usize)
+    }
+
+    /// Computes Always-On Local Recap listening analytics directly from `listening_history`.
+    pub async fn compute_recap(&self, period: RecapPeriod) -> Result<RecapReport> {
+        let cutoff = period
+            .days()
+            .map(|days| (Utc::now() - Duration::days(days)).to_rfc3339());
+
+        let rows = if let Some(since) = cutoff {
+            sqlx::query(
+                "SELECT video_id, title, artist, duration_ms, played_ms, played_at
+                 FROM listening_history
+                 WHERE played_at >= ?
+                 ORDER BY played_at ASC",
+            )
+            .bind(since)
+            .fetch_all(&self.pool)
+            .await?
+        } else {
+            sqlx::query(
+                "SELECT video_id, title, artist, duration_ms, played_ms, played_at
+                 FROM listening_history
+                 ORDER BY played_at ASC",
+            )
+            .fetch_all(&self.pool)
+            .await?
+        };
+
+        let mut total_plays: u64 = 0;
+        let mut total_ms: u64 = 0;
+        let mut unique_tracks: HashSet<String> = HashSet::new();
+        let mut unique_artists: HashSet<String> = HashSet::new();
+        let mut artist_agg: HashMap<String, (u64, u64)> = HashMap::new();
+        let mut track_agg: HashMap<String, (String, String, u64, u64)> = HashMap::new();
+        let mut hour_distribution = [0u32; 24];
+        let mut weekday_distribution = [0u32; 7];
+        let mut active_days: BTreeSet<NaiveDate> = BTreeSet::new();
+
+        for r in rows {
+            let video_id: String = r.get(0);
+            let title: String = r.get(1);
+            let raw_artist: String = r.get(2);
+            let duration_ms: Option<i64> = r.get(3);
+            let played_ms: i64 = r.get(4);
+            let played_at: String = r.get(5);
+
+            // Use played_ms if meaningful, otherwise fall back to duration_ms (capped sensibly).
+            let effective_ms = if played_ms > 1_000 {
+                played_ms as u64
+            } else {
+                duration_ms.unwrap_or(180_000).clamp(0, 3_600_000) as u64
+            };
+            let effective_secs = effective_ms / 1000;
+
+            let artist = raw_artist
+                .split(['•', '·'])
+                .next()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Unknown Artist")
+                .to_string();
+
+            total_plays += 1;
+            total_ms += effective_ms;
+            unique_tracks.insert(video_id.clone());
+            unique_artists.insert(artist.to_ascii_lowercase());
+
+            let a = artist_agg.entry(artist.clone()).or_insert((0, 0));
+            a.0 += 1;
+            a.1 += effective_secs;
+
+            let t = track_agg
+                .entry(video_id)
+                .or_insert_with(|| (title, artist, 0, 0));
+            t.2 += 1;
+            t.3 += effective_secs;
+
+            if let Ok(dt) = DateTime::parse_from_rfc3339(&played_at) {
+                let utc = dt.with_timezone(&Utc);
+                hour_distribution[utc.hour() as usize % 24] += 1;
+                weekday_distribution[utc.weekday().num_days_from_monday() as usize % 7] += 1;
+                active_days.insert(utc.date_naive());
+            }
+        }
+
+        let mut top_artists: Vec<TopArtistStat> = artist_agg
+            .into_iter()
+            .map(|(artist, (play_count, total_secs))| TopArtistStat {
+                artist,
+                play_count,
+                total_secs,
+            })
+            .collect();
+        top_artists.sort_by(|a, b| {
+            b.play_count
+                .cmp(&a.play_count)
+                .then_with(|| b.total_secs.cmp(&a.total_secs))
+        });
+        top_artists.truncate(15);
+
+        let mut top_tracks: Vec<TopTrackStat> = track_agg
+            .into_iter()
+            .map(
+                |(video_id, (title, artist, play_count, total_secs))| TopTrackStat {
+                    video_id,
+                    title,
+                    artist,
+                    play_count,
+                    total_secs,
+                },
+            )
+            .collect();
+        top_tracks.sort_by(|a, b| {
+            b.play_count
+                .cmp(&a.play_count)
+                .then_with(|| b.total_secs.cmp(&a.total_secs))
+        });
+        top_tracks.truncate(15);
+
+        let (current_streak_days, longest_streak_days) = compute_streaks(&active_days);
+
+        Ok(RecapReport {
+            period,
+            total_plays,
+            total_secs: total_ms / 1000,
+            unique_tracks: unique_tracks.len() as u64,
+            unique_artists: unique_artists.len() as u64,
+            current_streak_days,
+            longest_streak_days,
+            top_artists,
+            top_tracks,
+            hour_distribution,
+            weekday_distribution,
+        })
+    }
+}
+
+fn compute_streaks(days: &BTreeSet<NaiveDate>) -> (u32, u32) {
+    if days.is_empty() {
+        return (0, 0);
+    }
+    let mut longest: u32 = 0;
+    let mut run: u32 = 0;
+    let mut prev: Option<NaiveDate> = None;
+
+    for &day in days {
+        if let Some(p) = prev
+            && day.signed_duration_since(p).num_days() == 1
+        {
+            run += 1;
+        } else {
+            run = 1;
+        }
+        longest = longest.max(run);
+        prev = Some(day);
+    }
+
+    // Current streak counts backwards from today (or yesterday if not played yet today).
+    let today = Utc::now().date_naive();
+    let mut cursor = if days.contains(&today) {
+        today
+    } else if days.contains(&(today - Duration::days(1))) {
+        today - Duration::days(1)
+    } else {
+        return (0, longest);
+    };
+
+    let mut current: u32 = 0;
+    while days.contains(&cursor) {
+        current += 1;
+        cursor -= Duration::days(1);
+    }
+    (current, longest)
+}
+
+fn matches_local_rules(t: &LocalTrack, rules: &[SmartPlaylistRule]) -> bool {
+    rules.iter().all(|rule| match rule {
+        SmartPlaylistRule::LosslessOnly => t.is_lossless,
+        SmartPlaylistRule::MinSampleRateHz(sr) => t.sample_rate_hz >= *sr,
+        SmartPlaylistRule::ArtistContains(q) => t
+            .artist
+            .to_ascii_lowercase()
+            .contains(&q.to_ascii_lowercase()),
+        SmartPlaylistRule::TitleContains(q) => t
+            .title
+            .to_ascii_lowercase()
+            .contains(&q.to_ascii_lowercase()),
+        SmartPlaylistRule::PlayedWithinDays(_) | SmartPlaylistRule::MinPlayCount(_) => true,
+    })
+}
+
+fn codec_to_str(c: AudioCodec) -> &'static str {
+    match c {
+        AudioCodec::Aac => "aac",
+        AudioCodec::Opus => "opus",
+        AudioCodec::Flac => "flac",
+        AudioCodec::Alac => "alac",
+        AudioCodec::Mp3 => "mp3",
+        AudioCodec::Vorbis => "vorbis",
+        AudioCodec::Pcm => "pcm",
+        AudioCodec::Unknown => "unknown",
+    }
+}
+
+fn str_to_codec(s: &str) -> AudioCodec {
+    match s {
+        "aac" => AudioCodec::Aac,
+        "opus" => AudioCodec::Opus,
+        "flac" => AudioCodec::Flac,
+        "alac" => AudioCodec::Alac,
+        "mp3" => AudioCodec::Mp3,
+        "vorbis" => AudioCodec::Vorbis,
+        "pcm" => AudioCodec::Pcm,
+        _ => AudioCodec::Unknown,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn accounts_kv_and_search_history_roundtrip() {
+        let db = Database::open_in_memory().await.expect("open memory db");
+
+        db.set_kv("onboarding_done", "true").await.expect("set kv");
+        assert_eq!(
+            db.get_kv("onboarding_done")
+                .await
+                .expect("get kv")
+                .as_deref(),
+            Some("true")
+        );
+
+        let accounts = vec![
+            AccountProfile {
+                name: "Primary Listener".into(),
+                handle: Some("@primary".into()),
+                email: None,
+                avatar_url: Some("https://example.com/a.jpg".into()),
+                auth_user: "0".into(),
+                page_id: None,
+                is_brand_account: false,
+                is_selected: true,
+            },
+            AccountProfile {
+                name: "Synthwave Brand".into(),
+                handle: Some("@synthbrand".into()),
+                email: None,
+                avatar_url: None,
+                auth_user: "0".into(),
+                page_id: Some("1029384756".into()),
+                is_brand_account: true,
+                is_selected: false,
+            },
+        ];
+
+        db.save_accounts(&accounts).await.expect("save accounts");
+        let loaded = db.list_accounts().await.expect("list accounts");
+        assert_eq!(loaded.len(), 2);
+        assert!(loaded[0].is_selected);
+        assert_eq!(loaded[0].name, "Primary Listener");
+        assert!(loaded[1].is_brand_account);
+
+        db.record_search("daft punk").await.expect("search 1");
+        db.record_search("nujabes").await.expect("search 2");
+        let searches = db.recent_searches(10).await.expect("recent searches");
+        assert_eq!(searches.len(), 2);
+        assert!(searches.contains(&"daft punk".to_string()));
+        assert!(searches.contains(&"nujabes".to_string()));
+    }
+
+    #[tokio::test]
+    async fn recap_and_scrobble_queue_roundtrip() {
+        let db = Database::open_in_memory().await.expect("open memory db");
+
+        db.record_listen(
+            "vidA",
+            "Aruarian Dance",
+            "Nujabes • Modal Soul",
+            Some("Modal Soul"),
+            Some(250_000),
+            240_000,
+        )
+        .await
+        .expect("play 1");
+        db.record_listen(
+            "vidA",
+            "Aruarian Dance",
+            "Nujabes",
+            Some("Modal Soul"),
+            Some(250_000),
+            245_000,
+        )
+        .await
+        .expect("play 2");
+        db.record_listen(
+            "vidB",
+            "Instant Crush",
+            "Daft Punk",
+            Some("RAM"),
+            Some(337_000),
+            330_000,
+        )
+        .await
+        .expect("play 3");
+
+        let report = db
+            .compute_recap(RecapPeriod::AllTime)
+            .await
+            .expect("compute recap");
+        assert_eq!(report.total_plays, 3);
+        assert_eq!(report.unique_tracks, 2);
+        assert_eq!(report.unique_artists, 2);
+        assert_eq!(report.current_streak_days, 1);
+        assert_eq!(report.top_artists[0].artist, "Nujabes");
+        assert_eq!(report.top_artists[0].play_count, 2);
+        assert_eq!(report.top_tracks[0].video_id, "vidA");
+
+        db.enqueue_scrobble(
+            "lastfm",
+            "Nujabes",
+            "Aruarian Dance",
+            Some("Modal Soul"),
+            Some(250),
+            1_700_000_000,
+            Some("offline"),
+        )
+        .await
+        .expect("enqueue");
+        assert_eq!(db.pending_scrobble_count().await.expect("count"), 1);
+        let pending = db.list_pending_scrobbles(10).await.expect("list");
+        assert_eq!(pending.len(), 1);
+        db.delete_scrobble(pending[0].id).await.expect("delete");
+        assert_eq!(db.pending_scrobble_count().await.expect("count 0"), 0);
+    }
+}

@@ -1,0 +1,37 @@
+[package]
+name = "gt-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "glasstube"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+gt-artwork.workspace = true
+gt-audio.workspace = true
+gt-auth.workspace = true
+gt-config.workspace = true
+gt-core.workspace = true
+gt-db.workspace = true
+gt-dsp.workspace = true
+gt-innertube.workspace = true
+gt-integrations.workspace = true
+gt-local.workspace = true
+gt-lyrics.workspace = true
+gt-output.workspace = true
+gt-platform.workspace = true
+gt-resolver.workspace = true
+gt-ui.workspace = true
+gt-video.workspace = true
+parking_lot.workspace = true
+rand.workspace = true
+reqwest.workspace = true
+rust-glass.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

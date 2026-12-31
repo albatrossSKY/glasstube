@@ -1,0 +1,244 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use directories::ProjectDirs;
+use gt_core::{
+    AccentPreset, AudioQuality, GpuQualityMode, IntegrationConfig, Language, ListDensity, ThemeMode,
+};
+use serde::{Deserialize, Serialize};
+
+/// Cross-platform directories for GlassTube configuration, database, and caches.
+#[derive(Debug, Clone)]
+pub struct AppPaths {
+    pub config_dir: PathBuf,
+    pub data_dir: PathBuf,
+    pub cache_dir: PathBuf,
+}
+
+impl AppPaths {
+    /// Resolves OS-native paths (`AppData` on Windows, XDG on Linux, `Application Support` on macOS).
+    pub fn resolve() -> Result<Self> {
+        let dirs = ProjectDirs::from("io", "glasstube", "GlassTube")
+            .context("unable to determine platform application directories")?;
+        let paths = Self {
+            config_dir: dirs.config_dir().to_path_buf(),
+            data_dir: dirs.data_local_dir().to_path_buf(),
+            cache_dir: dirs.cache_dir().to_path_buf(),
+        };
+        paths.ensure_dirs()?;
+        Ok(paths)
+    }
+
+    /// Creates a custom isolated root (useful for tests or portable mode).
+    pub fn from_root(root: impl AsRef<Path>) -> Result<Self> {
+        let root = root.as_ref();
+        let paths = Self {
+            config_dir: root.join("config"),
+            data_dir: root.join("data"),
+            cache_dir: root.join("cache"),
+        };
+        paths.ensure_dirs()?;
+        Ok(paths)
+    }
+
+    pub fn ensure_dirs(&self) -> Result<()> {
+        fs::create_dir_all(&self.config_dir)
+            .with_context(|| format!("failed creating {}", self.config_dir.display()))?;
+        fs::create_dir_all(&self.data_dir)
+            .with_context(|| format!("failed creating {}", self.data_dir.display()))?;
+        fs::create_dir_all(&self.cache_dir)
+            .with_context(|| format!("failed creating {}", self.cache_dir.display()))?;
+        Ok(())
+    }
+
+    pub fn config_file(&self) -> PathBuf {
+        self.config_dir.join("config.toml")
+    }
+
+    pub fn database_file(&self) -> PathBuf {
+        self.data_dir.join("glasstube.db")
+    }
+
+    pub fn artwork_cache_dir(&self) -> PathBuf {
+        self.cache_dir.join("artwork")
+    }
+
+    pub fn offline_cache_dir(&self) -> PathBuf {
+        self.cache_dir.join("offline")
+    }
+
+    /// Best-effort default OS Music directory for one-click local Hi-Res scanning.
+    pub fn default_music_dir() -> Option<PathBuf> {
+        directories::UserDirs::new().and_then(|u| u.audio_dir().map(Path::to_path_buf))
+    }
+}
+
+/// User-configurable GlassTube settings persisted as TOML.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppConfig {
+    pub theme_mode: ThemeMode,
+    pub accent: AccentPreset,
+    /// UI scale factor clamped between `0.80` (80%) and `2.25` (225%).
+    pub ui_scale: f32,
+    /// Liquid-glass tint strength (`0.0` crystal clear to `1.0` dense frosted).
+    pub glass_tint: f32,
+    pub reduce_transparency: bool,
+    pub reduce_motion: bool,
+    /// Dynamically tint liquid glass using the active album/track artwork palette.
+    pub dynamic_artwork_colors: bool,
+    pub audio_quality: AudioQuality,
+    pub bit_perfect: bool,
+    pub sponsorblock_enabled: bool,
+    pub volume: f32,
+    /// Watched local Hi-Res / FLAC audio folders.
+    pub local_folders: Vec<String>,
+    /// Automatically stream matching local lossless FLAC/ALAC files when playing YTM tracks.
+    pub hybrid_flac_matching: bool,
+    /// Disk quota (MB) for predictive & offline cached streams.
+    pub offline_cache_quota_mb: u64,
+    /// Pre-cache the next 2 queue tracks for zero-latency skips.
+    pub predictive_precache: bool,
+    /// Discord Rich Presence and Last.fm / ListenBrainz / Maloja scrobbling settings.
+    pub integrations: IntegrationConfig,
+    /// Display language for UI navigation, controls, and accessibility labels.
+    pub language: Language,
+    /// Spacing & typography density for track grids and lists (Comfortable / Compact).
+    pub list_density: ListDensity,
+    /// Adaptive GPU rendering profile (Auto / Full Liquid Glass / Balanced / Eco).
+    pub gpu_quality: GpuQualityMode,
+    /// Opt-in startup update check (disabled by default for privacy).
+    pub check_updates_on_startup: bool,
+    pub last_auth_user: String,
+    pub last_page_id: Option<String>,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            theme_mode: ThemeMode::Dark,
+            accent: AccentPreset::TubeCrimson,
+            ui_scale: 1.0,
+            glass_tint: 0.30,
+            reduce_transparency: false,
+            reduce_motion: false,
+            dynamic_artwork_colors: true,
+            audio_quality: AudioQuality::High,
+            bit_perfect: false,
+            sponsorblock_enabled: true,
+            volume: 0.85,
+            local_folders: Vec::new(),
+            hybrid_flac_matching: true,
+            offline_cache_quota_mb: 2048,
+            predictive_precache: true,
+            integrations: IntegrationConfig::default(),
+            language: Language::En,
+            list_density: ListDensity::Comfortable,
+            gpu_quality: GpuQualityMode::Auto,
+            check_updates_on_startup: false,
+            last_auth_user: "0".to_string(),
+            last_page_id: None,
+        }
+    }
+}
+
+impl AppConfig {
+    pub const MIN_SCALE: f32 = 0.80;
+    pub const MAX_SCALE: f32 = 2.25;
+
+    /// Clamps numeric settings to safe operating ranges.
+    pub fn sanitize(&mut self) {
+        if !self.ui_scale.is_finite() {
+            self.ui_scale = 1.0;
+        }
+        self.ui_scale = self.ui_scale.clamp(Self::MIN_SCALE, Self::MAX_SCALE);
+
+        if !self.glass_tint.is_finite() {
+            self.glass_tint = 0.30;
+        }
+        self.glass_tint = self.glass_tint.clamp(0.0, 1.0);
+
+        if !self.volume.is_finite() {
+            self.volume = 0.85;
+        }
+        self.volume = self.volume.clamp(0.0, 1.0);
+
+        if self.last_auth_user.trim().is_empty() {
+            self.last_auth_user = "0".to_string();
+        }
+    }
+
+    /// Loads config from disk, returning defaults if the file doesn't exist yet.
+    pub fn load(path: &Path) -> Result<Self> {
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        let raw = fs::read_to_string(path)
+            .with_context(|| format!("failed reading config file {}", path.display()))?;
+        let mut cfg: Self = toml::from_str(&raw)
+            .with_context(|| format!("failed parsing config TOML at {}", path.display()))?;
+        cfg.sanitize();
+        Ok(cfg)
+    }
+
+    /// Saves config atomically by writing a sibling temp file and renaming into place.
+    pub fn save(&self, path: &Path) -> Result<()> {
+        let mut clean = self.clone();
+        clean.sanitize();
+
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("failed creating parent dir {}", parent.display()))?;
+        }
+        let body = toml::to_string_pretty(&clean).context("failed serializing config TOML")?;
+        let tmp = path.with_extension("toml.tmp");
+        fs::write(&tmp, body)
+            .with_context(|| format!("failed writing temp config {}", tmp.display()))?;
+        if let Err(rename_err) = fs::rename(&tmp, path) {
+            // On Windows, `rename` fails if destination already exists on older filesystems; fall back safely.
+            let _ = fs::remove_file(path);
+            fs::rename(&tmp, path).with_context(|| {
+                format!(
+                    "failed moving {} into {} (initial error: {rename_err})",
+                    tmp.display(),
+                    path.display()
+                )
+            })?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_roundtrip_and_sanitization() {
+        let dir =
+            std::env::temp_dir().join(format!("glasstube-config-test-{}", std::process::id()));
+        let paths = AppPaths::from_root(&dir).expect("temp paths");
+
+        let cfg = AppConfig {
+            theme_mode: ThemeMode::Light,
+            accent: AccentPreset::VacuumAmber,
+            ui_scale: 9.0, // out of bounds -> clamped
+            glass_tint: -2.0,
+            volume: 1.5,
+            reduce_motion: true,
+            ..Default::default()
+        };
+        cfg.save(&paths.config_file()).expect("save config");
+
+        let loaded = AppConfig::load(&paths.config_file()).expect("load config");
+        assert_eq!(loaded.theme_mode, ThemeMode::Light);
+        assert_eq!(loaded.accent, AccentPreset::VacuumAmber);
+        assert_eq!(loaded.ui_scale, AppConfig::MAX_SCALE);
+        assert_eq!(loaded.glass_tint, 0.0);
+        assert_eq!(loaded.volume, 1.0);
+        assert!(loaded.reduce_motion);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

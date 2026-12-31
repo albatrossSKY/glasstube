@@ -1,0 +1,16 @@
+[package]
+name = "gt-ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+gt-config.workspace = true
+gt-core.workspace = true
+gt-dsp.workspace = true
+gt-local.workspace = true
+gt-platform.workspace = true
+parking_lot.workspace = true
+rust-glass.workspace = true
+tracing.workspace = true

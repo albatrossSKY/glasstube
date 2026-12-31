@@ -1,0 +1,97 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/gt-core",
+    "crates/gt-config",
+    "crates/gt-db",
+    "crates/gt-auth",
+    "crates/gt-innertube",
+    "crates/gt-artwork",
+    "crates/gt-resolver",
+    "crates/gt-dsp",
+    "crates/gt-output",
+    "crates/gt-audio",
+    "crates/gt-lyrics",
+    "crates/gt-video",
+    "crates/gt-local",
+    "crates/gt-platform",
+    "crates/gt-integrations",
+    "crates/gt-ui",
+    "crates/gt-app",
+    "crates/gt-tests",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/albatrossSKY/glasstube"
+homepage = "https://github.com/albatrossSKY/glasstube"
+description = "GlassTube — Pure-Rust, cross-platform native desktop client for YouTube Music with optical Liquid Glass UI"
+
+[workspace.dependencies]
+gt-core = { path = "crates/gt-core" }
+gt-config = { path = "crates/gt-config" }
+gt-db = { path = "crates/gt-db" }
+gt-auth = { path = "crates/gt-auth" }
+gt-innertube = { path = "crates/gt-innertube" }
+gt-artwork = { path = "crates/gt-artwork" }
+gt-resolver = { path = "crates/gt-resolver" }
+gt-dsp = { path = "crates/gt-dsp" }
+gt-output = { path = "crates/gt-output" }
+gt-audio = { path = "crates/gt-audio" }
+gt-lyrics = { path = "crates/gt-lyrics" }
+gt-video = { path = "crates/gt-video" }
+gt-local = { path = "crates/gt-local" }
+gt-platform = { path = "crates/gt-platform" }
+gt-integrations = { path = "crates/gt-integrations" }
+gt-ui = { path = "crates/gt-ui" }
+
+anyhow = "1"
+async-trait = "0.1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
+cpal = "0.15"
+directories = "6"
+futures-util = "0.3"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+keyring = "3.6"
+lofty = "0.22"
+md-5 = "0.10"
+parking_lot = "0.12"
+rand = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls-webpki-roots", "gzip", "cookies"] }
+rtrb = "0.3"
+rust-glass = "0.5.1"
+rustfft = "6"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha1 = "0.10"
+sha2 = "0.10"
+souvlaki = { version = "0.9", default-features = false, features = ["use_zbus"] }
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite", "migrate", "macros", "chrono"] }
+symphonia = { version = "0.5", features = ["all"] }
+tao = "0.38"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2"
+walkdir = "2"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_UI_Controls", "Win32_UI_HiDpi", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_LibraryLoader"] }
+wry = "0.58"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true
+
+[profile.dev]
+opt-level = 1
+
+# Optimize dependencies in dev builds so rust-glass font shaping and shaders run smoothly.
+[profile.dev.package."*"]
+opt-level = 3

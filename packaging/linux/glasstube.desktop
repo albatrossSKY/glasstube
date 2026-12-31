@@ -1,0 +1,12 @@
+[Desktop Entry]
+Name=GlassTube
+GenericName=YouTube Music Player
+Comment=Pure-Rust native YouTube Music desktop client with optical Liquid Glass UI
+Exec=glasstube %u
+Terminal=false
+Type=Application
+Categories=AudioVideo;Audio;Music;Player;
+Keywords=youtube;music;flac;audio;streaming;
+MimeType=x-scheme-handler/glasstube;x-scheme-handler/ytmusic;audio/flac;audio/mpeg;audio/mp4;audio/ogg;audio/x-wav;
+StartupNotify=true
+StartupWMClass=glasstube

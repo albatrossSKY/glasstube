@@ -1,0 +1,30 @@
+[package]
+name = "gt-tests"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+gt-artwork.workspace = true
+gt-audio.workspace = true
+gt-auth.workspace = true
+gt-config.workspace = true
+gt-core.workspace = true
+gt-db.workspace = true
+gt-dsp.workspace = true
+gt-innertube.workspace = true
+gt-integrations.workspace = true
+gt-local.workspace = true
+gt-lyrics.workspace = true
+gt-output.workspace = true
+gt-platform.workspace = true
+gt-resolver.workspace = true
+gt-ui.workspace = true
+image.workspace = true
+parking_lot.workspace = true
+reqwest.workspace = true
+rust-glass.workspace = true
+serde_json.workspace = true
+symphonia.workspace = true
+tokio.workspace = true

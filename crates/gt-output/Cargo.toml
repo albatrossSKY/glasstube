@@ -1,0 +1,13 @@
+[package]
+name = "gt-output"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+cpal.workspace = true
+gt-core.workspace = true
+rtrb.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
