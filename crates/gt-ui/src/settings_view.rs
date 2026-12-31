@@ -780,25 +780,23 @@ pub(crate) fn show_settings_page(app: &mut GlassTubeApp, ui: &mut Ui) {
 
 fn show_wake_alarms_section(app: &mut GlassTubeApp, ui: &mut Ui) {
     section(ui, "Wake-Up Alarms (Partner to Sleep Timer)", |ui| {
-        ui.horizontal(|ui| {
-            ui.caption(
-                "Automatically start a playlist or station at a set local time with a smooth volume fade-in (works while minimized to System Tray).",
-            );
-            ui.spacer();
-            if ui
-                .prominent_button(if app.show_alarm_editor {
-                    "Close Editor"
-                } else {
-                    "+ New Alarm"
-                })
-                .clicked()
-            {
-                if !app.show_alarm_editor {
-                    app.alarm_draft = WakeAlarm::default();
-                }
-                app.show_alarm_editor = !app.show_alarm_editor;
+        ui.caption(
+            "Automatically start a playlist or station at a set local time with a smooth volume fade-in (works while minimized to System Tray).",
+        );
+        ui.space(6.0);
+        if ui
+            .prominent_button(if app.show_alarm_editor {
+                "Close Editor"
+            } else {
+                "+ New Alarm"
+            })
+            .clicked()
+        {
+            if !app.show_alarm_editor {
+                app.alarm_draft = WakeAlarm::default();
             }
-        });
+            app.show_alarm_editor = !app.show_alarm_editor;
+        }
 
         if app.alarms.is_empty() && !app.show_alarm_editor {
             ui.space(6.0);
@@ -808,32 +806,19 @@ fn show_wake_alarms_section(app: &mut GlassTubeApp, ui: &mut Ui) {
             for alarm in alarms {
                 ui.space(8.0);
                 ui.card(|ui| {
-                    ui.horizontal(|ui| {
-                        let mut enabled = alarm.enabled;
-                        if ui
-                            .toggle(
-                                &mut enabled,
-                                &format!("{}  ·  {}", alarm.time_string(), alarm.label),
-                            )
-                            .changed
-                        {
-                            app.send_command(AppCommand::ToggleAlarm {
-                                id: alarm.id,
-                                enabled,
-                            });
-                        }
-                        ui.spacer();
-                        if ui.button("Test Fade-In").clicked() {
-                            app.send_command(AppCommand::TestAlarm(alarm.id));
-                        }
-                        if ui.button("Edit").clicked() {
-                            app.alarm_draft = alarm.clone();
-                            app.show_alarm_editor = true;
-                        }
-                        if ui.button("Delete").clicked() {
-                            app.send_command(AppCommand::DeleteAlarm(alarm.id));
-                        }
-                    });
+                    let mut enabled = alarm.enabled;
+                    if ui
+                        .toggle(
+                            &mut enabled,
+                            &format!("{}  ·  {}", alarm.time_string(), alarm.label),
+                        )
+                        .changed
+                    {
+                        app.send_command(AppCommand::ToggleAlarm {
+                            id: alarm.id,
+                            enabled,
+                        });
+                    }
                     let src_desc = if alarm.source_title.trim().is_empty() {
                         alarm.source_kind.label().to_string()
                     } else {
@@ -847,6 +832,19 @@ fn show_wake_alarms_section(app: &mut GlassTubeApp, ui: &mut Ui) {
                         alarm.target_volume * 100.0,
                         if alarm.shuffle { "  •  Shuffle" } else { "" },
                     ));
+                    ui.space(4.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Test Fade-In").clicked() {
+                            app.send_command(AppCommand::TestAlarm(alarm.id));
+                        }
+                        if ui.button("Edit").clicked() {
+                            app.alarm_draft = alarm.clone();
+                            app.show_alarm_editor = true;
+                        }
+                        if ui.button("Delete").clicked() {
+                            app.send_command(AppCommand::DeleteAlarm(alarm.id));
+                        }
+                    });
                 });
             }
         }
