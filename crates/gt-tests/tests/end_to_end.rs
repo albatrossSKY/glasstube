@@ -1269,3 +1269,92 @@ fn milestone14_lan_remote_qr_code_and_obs_overlay_settings_e2e() {
     assert!(app.remote_status.running);
     assert!(app.remote_status.pin_required);
 }
+
+#[test]
+fn milestone17_playback_health_banner_and_diagnostics_e2e() {
+    let (cmd_tx, _cmd_rx) = mpsc::channel::<AppCommand>();
+    let (event_tx, event_rx) = mpsc::channel::<AppEvent>();
+    let waker: SharedWaker = Arc::new(Mutex::new(None));
+
+    let mut app = GlassTubeApp::new(
+        AppConfig::default(),
+        None,
+        AuthStatus::GuestPreview,
+        cmd_tx,
+        event_rx,
+        waker,
+    );
+
+    event_tx
+        .send(AppEvent::PlaybackUpdated(gt_core::PlaybackSnapshot {
+            last_error: Some(
+                "HTTP 403 Forbidden on https://rr1.googlevideo.com/videoplayback?sig=TOPSECRET"
+                    .into(),
+            ),
+            ..Default::default()
+        }))
+        .expect("send error snapshot");
+    event_tx
+        .send(AppEvent::PlaybackHealthUpdated(
+            gt_core::PlaybackHealthReport {
+                healthy: true,
+                checked_at_utc: "2026-12-31T12:00:00Z".into(),
+                probe_video_id: "M7lc1UVf-VE".into(),
+                resolver_source: Some("InnerTube/ANDROID_VR".into()),
+                codec: Some("Opus".into()),
+                itag: Some(251),
+                bitrate_kbps: Some(128),
+                http_status: Some(206),
+                bytes_probed: 65536,
+                container_valid: true,
+                latency_ms: 412,
+                summary: "Healthy — resolved Opus (128 kbps, itag 251) and verified 64 KB audio header in 412 ms.".into(),
+                error_category: None,
+                guidance: None,
+            },
+        ))
+        .expect("send health report");
+
+    let mut ctx = Context::new();
+    app.setup(&mut ctx);
+    let frame = FrameInfo::default();
+    let mut t = 0.0;
+
+    // Render Home with actionable error banner, then Settings with Playback Health & Diagnostics.
+    for nav in [NavSection::Home, NavSection::Settings] {
+        app.navigate_to(nav);
+        for _ in 0..8 {
+            t += 0.016;
+            ctx.begin_frame(vec2(1280.0, 820.0), 1.0, t, &[]);
+            app.update(&mut ctx, &frame);
+            ctx.end_frame();
+        }
+        assert!(
+            !ctx.wants_relayout(),
+            "{nav:?} with Playback Health / error banner must settle with zero flicker"
+        );
+    }
+
+    assert!(app.playback_health.as_ref().is_some_and(|h| h.healthy));
+    assert!(app.last_playback_error.is_some());
+}
+
+#[tokio::test]
+#[ignore = "live YouTube network probe run by scheduled playback-health workflow"]
+async fn playback_health_live_probe() {
+    let http = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(25))
+        .build()
+        .expect("reqwest client");
+    let resolver = gt_resolver::CompositeResolver::new(http.clone());
+    let report = gt_resolver::run_playback_health_check(&http, &resolver, None, None).await;
+    println!("Live Playback Health Report: {report:#?}");
+    assert!(
+        report.healthy,
+        "Live YouTube playback health probe failed: {}",
+        report.summary
+    );
+    assert!(report.container_valid);
+    assert!(report.bytes_probed >= 1024);
+}

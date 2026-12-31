@@ -259,6 +259,10 @@ pub enum AppCommand {
         port: u16,
         pin: String,
     },
+
+    // --- Milestone 17: Playback Health Check & Diagnostics ---
+    /// Resolves a real public YouTube audio stream and probes its HTTP range + container header.
+    RunPlaybackHealthCheck,
 }
 
 /// Live runtime status of the LAN Phone Web Remote & OBS Streamer Overlay HTTP/WS server.
@@ -270,6 +274,25 @@ pub struct RemoteServerStatus {
     pub api_url: String,
     pub pin_required: bool,
     pub error: Option<String>,
+}
+
+/// Result of a real end-to-end YouTube stream resolution + Range/container playback health probe.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PlaybackHealthReport {
+    pub healthy: bool,
+    pub checked_at_utc: String,
+    pub probe_video_id: String,
+    pub resolver_source: Option<String>,
+    pub codec: Option<String>,
+    pub itag: Option<u32>,
+    pub bitrate_kbps: Option<u32>,
+    pub http_status: Option<u16>,
+    pub bytes_probed: usize,
+    pub container_valid: bool,
+    pub latency_ms: u64,
+    pub summary: String,
+    pub error_category: Option<String>,
+    pub guidance: Option<String>,
 }
 
 /// Events sent from the background Tokio runtime back to the `rust-glass` UI thread.
@@ -425,4 +448,7 @@ pub enum AppEvent {
 
     // --- Milestone 14 Events ---
     RemoteServerUpdated(RemoteServerStatus),
+
+    // --- Milestone 17 Events ---
+    PlaybackHealthUpdated(PlaybackHealthReport),
 }

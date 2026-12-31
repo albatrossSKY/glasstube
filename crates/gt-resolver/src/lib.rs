@@ -1,3 +1,4 @@
+pub mod health;
 pub mod player;
 pub mod ytdlp;
 
@@ -10,6 +11,10 @@ use parking_lot::RwLock;
 use thiserror::Error;
 use tracing::{debug, warn};
 
+pub use health::{
+    DEFAULT_HEALTH_PROBE_VIDEOS, classify_playback_error, format_anonymized_diagnostics,
+    looks_like_audio_container, run_playback_health_check,
+};
 pub use player::InnerTubePlayerResolver;
 pub use ytdlp::YtDlpFallbackResolver;
 

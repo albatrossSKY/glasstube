@@ -1,0 +1,63 @@
+name: Playback Health Check
+
+on:
+  schedule:
+    # Run daily at 09:00 UTC to detect YouTube InnerTube / cipher changes early.
+    - cron: "0 9 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  live-probe:
+    name: Live YouTube Audio Stream Health Probe
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libasound2-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libwayland-dev libx11-dev libxi-dev libxcursor-dev libxrandr-dev \
+            libvulkan1 libgtk-3-dev libwebkit2gtk-4.1-dev libsoup-3.0-dev \
+            libdbus-1-dev pkg-config
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run live YouTube audio stream resolution & container probe
+        id: probe
+        continue-on-error: true
+        run: |
+          cargo test -p gt-tests --test end_to_end playback_health_live_probe -- --ignored --nocapture
+
+      - name: Report failure via GitHub Issue (scheduled runs)
+        if: steps.probe.outcome == 'failure' && github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          EXISTING="$(gh issue list --label playback-health --state open --json number --jq '.[0].number // empty')"
+          BODY="The scheduled daily **Playback Health Check** failed on \`${GITHUB_SHA:0:7}\`.
+
+          YouTube may have updated its InnerTube player API, stream cipher, or client challenge.
+          Inspect the workflow run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          if [[ -n "$EXISTING" ]]; then
+            gh issue comment "$EXISTING" --body "$BODY"
+          else
+            gh label create playback-health --description "Automated YouTube playback health alerts" --color D93F0B --force || true
+            gh issue create \
+              --title "Playback Health Check failed — YouTube stream resolution degraded" \
+              --label playback-health \
+              --body "$BODY"
+          fi
+
+      - name: Fail workflow if live probe failed
+        if: steps.probe.outcome == 'failure'
+        run: exit 1

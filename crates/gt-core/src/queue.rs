@@ -186,6 +186,8 @@ pub struct PlaybackSnapshot {
     pub ab_loop_start_ms: Option<u64>,
     /// Optional A–B section loop end marker (ms).
     pub ab_loop_end_ms: Option<u64>,
+    /// Last actionable stream/playback error message (cleared automatically when playback recovers).
+    pub last_error: Option<String>,
 }
 
 /// Result of querying YouTube Music's `/next` endpoint for an Up Next / Radio queue.

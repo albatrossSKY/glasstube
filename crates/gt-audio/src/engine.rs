@@ -648,6 +648,7 @@ fn run_audio_thread(
                         },
                         ab_loop_start_ms: None,
                         ab_loop_end_ms: None,
+                        last_error: None,
                     }));
 
                     let speed = resampler_speed_for(&eff, intact);
@@ -1075,6 +1076,7 @@ fn emit_snapshot(
             bit_perfect_status: bp_status,
             ab_loop_start_ms: ab_loop.0,
             ab_loop_end_ms: ab_loop.1,
+            last_error: None,
         },
         None => PlaybackSnapshot {
             status: PlaybackStatus::Idle,
@@ -1089,6 +1091,7 @@ fn emit_snapshot(
             signal_path: SignalPathInfo::default(),
             ab_loop_start_ms: None,
             ab_loop_end_ms: None,
+            last_error: None,
         },
     };
     let _ = event_tx.send(EngineEvent::Snapshot(snapshot));

@@ -708,6 +708,71 @@ pub(crate) fn show_settings_page(app: &mut GlassTubeApp, ui: &mut Ui) {
             }
         });
     });
+
+    ui.space(14.0);
+
+    section(ui, "Playback Health & Diagnostics", |ui| {
+        ui.caption(
+            "Tests live YouTube stream resolution, HTTP Range delivery, and audio container headers so YouTube API changes are caught early.",
+        );
+        ui.space(8.0);
+        ui.horizontal(|ui| {
+            if app.playback_health_loading {
+                ui.spinner();
+                ui.space(6.0);
+                ui.caption("Probing live YouTube audio stream…");
+            } else if ui.prominent_button("Run Playback Health Check").clicked() {
+                app.playback_health_loading = true;
+                app.send_command(AppCommand::RunPlaybackHealthCheck);
+            }
+            ui.space(8.0);
+            if ui.button("Copy Diagnostics").clicked() {
+                let diag = app.build_anonymized_diagnostics();
+                ui.ctx.copy_text(&diag);
+                ui.ctx.toast(
+                    Some(Icon::Check),
+                    "Copied anonymized diagnostics (no cookies, PINs, or URLs).",
+                );
+            }
+        });
+
+        if let Some(report) = &app.playback_health {
+            ui.space(8.0);
+            let status_prefix = if report.healthy {
+                "Status: Healthy"
+            } else {
+                "Status: Degraded / Action Needed"
+            };
+            ui.strong(&format!("{status_prefix} ({} ms)", report.latency_ms));
+            ui.caption(&report.summary);
+            if let Some(cat) = &report.error_category {
+                ui.caption(&format!("Category: {cat}"));
+            }
+            if let Some(guide) = &report.guidance {
+                ui.caption(guide);
+            }
+            ui.caption(&format!(
+                "Probe: {}  •  Resolver: {}  •  Codec: {} (itag {})  •  HTTP {}  •  {} KB verified",
+                report.probe_video_id,
+                report.resolver_source.as_deref().unwrap_or("none"),
+                report.codec.as_deref().unwrap_or("n/a"),
+                report
+                    .itag
+                    .map(|i| i.to_string())
+                    .unwrap_or_else(|| "n/a".into()),
+                report
+                    .http_status
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| "n/a".into()),
+                report.bytes_probed / 1024,
+            ));
+        } else {
+            ui.space(6.0);
+            ui.caption(
+                "Privacy guarantee: Copy Diagnostics automatically strips cookies, auth tokens, pairing PINs, LAN IPs, and signed stream URLs.",
+            );
+        }
+    });
 }
 
 /// Paints a crisp, scannable vector QR code with a white rounded quiet-zone frame.

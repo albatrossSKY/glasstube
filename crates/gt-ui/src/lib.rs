@@ -27,10 +27,11 @@ use gt_core::{
     AccentPreset, AppCommand, AppEvent, AudioTelemetry, AuthStatus, DetailPage, DislikeStats,
     DynamicPalette, FeedPage, GlassThemePreset, GpuQualityMode, ImportPreviewState,
     IntegrationStatus, JamRoomState, LibraryTab, LikeRating, LocalTrack, LyricsDocument, MediaItem,
-    MediaMode, NavSection, OfflineCacheEntry, OfflineCacheStats, PlaybackSnapshot, PlaybackStatus,
-    PlaylistPrivacy, QueueState, RecapPeriod, RecapReport, RemoteServerStatus, SearchFilter,
-    SearchPage, Shelf, SmartPlaylist, SoundLabState, SponsorSegment, ThemeMode, TrackAnalysis,
-    TrackChapter, TrackComment, UpdateInfo, VideoVariant, VisualizerMode,
+    MediaMode, NavSection, OfflineCacheEntry, OfflineCacheStats, PlaybackHealthReport,
+    PlaybackSnapshot, PlaybackStatus, PlaylistPrivacy, QueueState, RecapPeriod, RecapReport,
+    RemoteServerStatus, SearchFilter, SearchPage, Shelf, SmartPlaylist, SoundLabState,
+    SponsorSegment, ThemeMode, TrackAnalysis, TrackChapter, TrackComment, UpdateInfo, VideoVariant,
+    VisualizerMode,
 };
 use gt_platform::{
     CUSTOM_TITLE_BAR_HEIGHT, SystemTrayHandle, TrayAction, WindowChromeHandle, WindowNavEvent,
@@ -207,6 +208,12 @@ pub struct GlassTubeApp {
     pub remote_status: RemoteServerStatus,
     pub remote_port_buf: String,
 
+    // Milestone 17: Playback Health Check & Anonymized Diagnostics
+    pub playback_health: Option<PlaybackHealthReport>,
+    pub playback_health_loading: bool,
+    pub last_playback_error: Option<String>,
+    pub playback_error_dismissed: bool,
+
     detail_stack: Vec<DetailPage>,
     nav_back: Vec<NavSnapshot>,
     nav_forward: Vec<NavSnapshot>,
@@ -359,6 +366,10 @@ impl GlassTubeApp {
             allow_close: false,
             remote_status: RemoteServerStatus::default(),
             remote_port_buf,
+            playback_health: None,
+            playback_health_loading: false,
+            last_playback_error: None,
+            playback_error_dismissed: false,
             detail_stack: Vec::new(),
             nav_back: Vec::new(),
             nav_forward: Vec::new(),
@@ -373,6 +384,32 @@ impl GlassTubeApp {
             event_rx,
             shared_waker,
         }
+    }
+
+    /// Top inset reserved for the seamless custom Liquid Glass title bar (when active on Windows).
+    pub(crate) fn build_anonymized_diagnostics(&self) -> String {
+        let auth_summary = match &self.auth_status {
+            AuthStatus::SignedIn { accounts, .. } => {
+                format!("Signed In ({} account(s))", accounts.len().max(1))
+            }
+            AuthStatus::GuestPreview => "Guest Preview".to_string(),
+            AuthStatus::SigningIn { .. } => "Signing In".to_string(),
+            AuthStatus::SignedOut => "Signed Out".to_string(),
+        };
+        gt_core::format_anonymized_diagnostics(
+            env!("CARGO_PKG_VERSION"),
+            &auth_summary,
+            self.config.audio_quality.label(),
+            self.config.bit_perfect,
+            self.config.hybrid_flac_matching,
+            self.config.sponsorblock_enabled,
+            self.config.remote_enabled,
+            &self.playback.signal_path.codec,
+            self.playback.signal_path.sample_rate_hz,
+            self.playback.signal_path.bitrate_kbps,
+            self.last_playback_error.as_deref(),
+            self.playback_health.as_ref(),
+        )
     }
 
     /// Top inset reserved for the seamless custom Liquid Glass title bar (when active on Windows).
@@ -1093,6 +1130,14 @@ impl GlassTubeApp {
                     ctx.toast(Some(Icon::Warning), format!("{context}: {message}"));
                 }
                 AppEvent::PlaybackUpdated(snapshot) => {
+                    if let Some(ref msg) = snapshot.last_error {
+                        if self.last_playback_error.as_deref() != Some(msg.as_str()) {
+                            self.last_playback_error = Some(msg.clone());
+                            self.playback_error_dismissed = false;
+                        }
+                    } else if snapshot.status == PlaybackStatus::Playing {
+                        self.playback_error_dismissed = true;
+                    }
                     self.playback = snapshot;
                     ctx.request_repaint();
                 }
@@ -1288,6 +1333,11 @@ impl GlassTubeApp {
                 }
                 AppEvent::RemoteServerUpdated(status) => {
                     self.remote_status = status;
+                    ctx.request_relayout();
+                }
+                AppEvent::PlaybackHealthUpdated(report) => {
+                    self.playback_health_loading = false;
+                    self.playback_health = Some(report);
                     ctx.request_relayout();
                 }
             }

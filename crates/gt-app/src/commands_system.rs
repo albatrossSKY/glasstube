@@ -816,6 +816,45 @@ impl BackendState {
                     );
                 }
             }
+
+            // --- Milestone 17: Playback Health Check & Diagnostics ---
+            AppCommand::RunPlaybackHealthCheck => {
+                let http_c = http.clone();
+                let session_c = current_session.clone();
+                let tx = event_tx.clone();
+                let wk = Arc::clone(waker);
+                tokio::spawn(async move {
+                    let resolver = gt_resolver::CompositeResolver::new(http_c.clone());
+                    let report = gt_resolver::run_playback_health_check(
+                        &http_c,
+                        &resolver,
+                        session_c.as_ref(),
+                        None,
+                    )
+                    .await;
+                    let is_err = !report.healthy;
+                    let toast_msg = if report.healthy {
+                        format!("Playback Health Check passed ({} ms)", report.latency_ms)
+                    } else {
+                        format!(
+                            "Playback Health Check failed: {}",
+                            report
+                                .error_category
+                                .as_deref()
+                                .unwrap_or("Stream resolution failed")
+                        )
+                    };
+                    emit(&tx, &wk, AppEvent::PlaybackHealthUpdated(report));
+                    emit(
+                        &tx,
+                        &wk,
+                        AppEvent::Toast {
+                            message: toast_msg,
+                            is_error: is_err,
+                        },
+                    );
+                });
+            }
             _ => {}
         }
         false

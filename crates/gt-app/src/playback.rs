@@ -1409,6 +1409,8 @@ impl PlaybackController {
                 }
             }
             EngineEvent::Error(msg) => {
+                self.last_snapshot.last_error = Some(msg.clone());
+                self.emit(AppEvent::PlaybackUpdated(self.last_snapshot.clone()));
                 self.emit(AppEvent::Toast {
                     message: msg,
                     is_error: true,

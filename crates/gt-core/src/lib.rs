@@ -1,5 +1,6 @@
 pub mod auth;
 pub mod catalog;
+pub mod diagnostics;
 pub mod dsp;
 pub mod ecosystem;
 pub mod events;
@@ -17,6 +18,9 @@ pub use catalog::{
     ImportPreviewState, ImportTrackSource, LibraryTab, LikeRating, MediaItem, MediaKind, MoodChip,
     PlaylistPrivacy, SearchFilter, SearchPage, Shelf, ShelfLayout,
 };
+pub use diagnostics::{
+    classify_playback_error, format_anonymized_diagnostics, redact_sensitive_text,
+};
 pub use dsp::{
     AutoMixMode, BitPerfectStatus, EqPreset, FilterKind, GRAPHIC_10_FREQS_HZ, ParametricBand,
     SoundLabState, TrackAnalysis, TrackOverride,
@@ -25,7 +29,7 @@ pub use ecosystem::{
     DeepLinkAction, IntegrationConfig, IntegrationStatus, JamPeer, JamRoomState, PendingScrobble,
     RecapPeriod, RecapReport, TopArtistStat, TopTrackStat, UpdateInfo,
 };
-pub use events::{AppCommand, AppEvent, RemoteServerStatus};
+pub use events::{AppCommand, AppEvent, PlaybackHealthReport, RemoteServerStatus};
 pub use i18n::{GpuQualityMode, Language};
 pub use local::{
     LocalTrack, OfflineCacheEntry, OfflineCacheStats, SmartPlaylist, SmartPlaylistRule,

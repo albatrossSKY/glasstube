@@ -194,6 +194,39 @@ pub fn show_main_shell(app: &mut GlassTubeApp, ctx: &mut Context) {
                     .id("main_page_scroll")
                     .insets(22.0, bottom_inset)
                     .show(ui, |ui| {
+                        if let Some(ref err_msg) = app.playback.last_error.clone()
+                            && !app.playback_error_dismissed
+                        {
+                            let (cat, guidance) = gt_core::classify_playback_error(err_msg);
+                            ui.card(|ui| {
+                                ui.horizontal(|ui| {
+                                    ui.strong(&format!("Playback Issue: {cat}"));
+                                    ui.spacer();
+                                    if ui.button("Dismiss").clicked() {
+                                        app.playback_error_dismissed = true;
+                                    }
+                                });
+                                ui.caption(&gt_core::redact_sensitive_text(err_msg));
+                                ui.caption(guidance);
+                                ui.space(6.0);
+                                ui.horizontal(|ui| {
+                                    if ui.prominent_button("Run Health Check").clicked() {
+                                        app.playback_health_loading = true;
+                                        app.send_command(AppCommand::RunPlaybackHealthCheck);
+                                        app.navigate_to(NavSection::Settings);
+                                    }
+                                    if ui.button("Copy Diagnostics").clicked() {
+                                        let diag = app.build_anonymized_diagnostics();
+                                        ui.ctx.copy_text(&diag);
+                                        ui.ctx.toast(
+                                            Some(Icon::Check),
+                                            "Copied anonymized playback diagnostics to clipboard.",
+                                        );
+                                    }
+                                });
+                            });
+                            ui.space(10.0);
+                        }
                         if app.has_open_detail() {
                             show_detail_page(app, ui);
                         } else {
