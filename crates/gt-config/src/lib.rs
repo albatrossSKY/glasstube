@@ -7,7 +7,15 @@ use gt_core::{
     AccentPreset, AudioQuality, GlassThemePreset, GpuQualityMode, IntegrationConfig, Language,
     ListDensity, SavedVisualizerPreset, ThemeMode,
 };
+use rand::Rng;
 use serde::{Deserialize, Serialize};
+
+/// Generates a cryptographically random 6-digit numeric pairing PIN for the Phone LAN Web Remote.
+pub fn generate_remote_pin() -> String {
+    let mut rng = rand::rngs::OsRng;
+    let code: u32 = rng.gen_range(0..1_000_000);
+    format!("{code:06}")
+}
 
 /// Cross-platform directories for GlassTube configuration, database, and caches.
 #[derive(Debug, Clone)]
@@ -129,7 +137,8 @@ pub struct AppConfig {
     pub remote_enabled: bool,
     /// TCP port for the LAN Phone Web Remote & OBS Streamer Overlay server (default `17990`).
     pub remote_port: u16,
-    /// Optional 4–8 character pairing PIN required for Phone Remote WebSocket/command control.
+    /// Required 4–12 character pairing PIN for Phone Remote WebSocket/command control.
+    /// Automatically generated as a 6-digit random PIN when unset or too short.
     pub remote_pin: String,
     pub last_auth_user: String,
     pub last_page_id: Option<String>,
@@ -167,7 +176,7 @@ impl Default for AppConfig {
             close_to_tray: false,
             remote_enabled: false,
             remote_port: 17990,
-            remote_pin: String::new(),
+            remote_pin: generate_remote_pin(),
             last_auth_user: "0".to_string(),
             last_page_id: None,
         }
@@ -209,6 +218,9 @@ impl AppConfig {
             self.remote_port = 17990;
         }
         self.remote_pin = self.remote_pin.trim().chars().take(12).collect();
+        if self.remote_pin.len() < 4 {
+            self.remote_pin = generate_remote_pin();
+        }
 
         if self.last_auth_user.trim().is_empty() {
             self.last_auth_user = "0".to_string();
@@ -290,6 +302,15 @@ mod tests {
         assert_eq!(loaded.rim_glow, 0.0);
         assert_eq!(loaded.volume, 1.0);
         assert!(loaded.reduce_motion);
+        assert_eq!(loaded.remote_pin.len(), 6);
+        assert!(loaded.remote_pin.chars().all(|c| c.is_ascii_digit()));
+
+        // Blank or too-short remote PIN must always be replaced with a fresh 6-digit PIN.
+        let mut blank_pin = loaded.clone();
+        blank_pin.remote_pin = "   ".to_string();
+        blank_pin.sanitize();
+        assert_eq!(blank_pin.remote_pin.len(), 6);
+        assert!(blank_pin.remote_pin.chars().all(|c| c.is_ascii_digit()));
 
         let _ = fs::remove_dir_all(&dir);
     }

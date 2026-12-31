@@ -2047,11 +2047,28 @@ fn show_settings_page(app: &mut GlassTubeApp, ui: &mut Ui) {
                     ui.add(TextEdit::new(&mut app.remote_port_buf).hint("17990"));
                 });
                 ui.space(6.0);
-                ui.caption("Optional PIN");
-                Fill::new().min(90.0).max(140.0).show(ui, |ui| {
-                    ui.add(TextEdit::new(&mut app.config.remote_pin).hint("None (open LAN)"));
+                ui.caption("Pairing PIN");
+                Fill::new().min(90.0).max(128.0).show(ui, |ui| {
+                    ui.add(TextEdit::new(&mut app.config.remote_pin).hint("6-digit PIN"));
                 });
                 ui.space(6.0);
+                if ui.button("Regenerate PIN").clicked() {
+                    app.config.remote_pin = gt_config::generate_remote_pin();
+                    app.mark_config_dirty();
+                    if app.config.remote_enabled {
+                        let port = app.config.remote_port;
+                        let pin = app.config.remote_pin.clone();
+                        app.send_command(AppCommand::SetRemoteServer {
+                            enabled: true,
+                            port,
+                            pin,
+                        });
+                    }
+                    ui.ctx.toast(
+                        Some(Icon::Check),
+                        "Generated a new 6-digit Phone Remote pairing PIN.",
+                    );
+                }
                 if ui.button("Apply & Restart").clicked() {
                     if let Ok(parsed) = app.remote_port_buf.trim().parse::<u16>()
                         && parsed >= 1024
@@ -2060,6 +2077,13 @@ fn show_settings_page(app: &mut GlassTubeApp, ui: &mut Ui) {
                     }
                     app.remote_port_buf = app.config.remote_port.to_string();
                     app.config.remote_pin = app.config.remote_pin.trim().chars().take(12).collect();
+                    if app.config.remote_pin.len() < 4 {
+                        app.config.remote_pin = gt_config::generate_remote_pin();
+                        ui.ctx.toast(
+                            Some(Icon::Info),
+                            "PIN must be at least 4 characters — generated a fresh 6-digit PIN.",
+                        );
+                    }
                     app.mark_config_dirty();
                     let enabled = app.config.remote_enabled;
                     let port = app.config.remote_port;
@@ -2067,6 +2091,10 @@ fn show_settings_page(app: &mut GlassTubeApp, ui: &mut Ui) {
                     app.send_command(AppCommand::SetRemoteServer { enabled, port, pin });
                 }
             });
+            ui.space(4.0);
+            ui.caption(
+                "Security: Auto-generated pairing PIN is always required for playback control, cross-site browser Origins are rejected, and wrong PIN guesses are rate-limited (5 tries / 60s lockout).",
+            );
 
             if let Some(err) = &app.remote_status.error {
                 ui.space(6.0);

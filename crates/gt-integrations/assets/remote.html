@@ -225,8 +225,8 @@
   <div id="pinModal" class="pin-modal">
     <div class="glass pin-card">
       <h2 style="margin:0 0 6px;font-size:18px;">Enter Pairing PIN</h2>
-      <div class="status">Set in GlassTube Settings → LAN Remote</div>
-      <input id="pinInput" inputmode="numeric" maxlength="12" placeholder="••••" />
+      <div id="pinHint" class="status">6-digit PIN shown in GlassTube Settings → LAN Remote</div>
+      <input id="pinInput" inputmode="numeric" maxlength="12" placeholder="••••••" />
       <button id="pinSubmit" style="width:100%;padding:12px;background:var(--accent);border-color:transparent;">Connect</button>
     </div>
   </div>
@@ -316,28 +316,35 @@
     }
 
     function connect() {
+      if (!pin || pin.length < 4) {
+        document.getElementById('status').textContent = 'PIN Required';
+        document.getElementById('pinModal').classList.add('show');
+        return;
+      }
+      let opened = false;
       const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-      const url = `${proto}://${location.host}/ws${pin ? `?pin=${encodeURIComponent(pin)}` : ''}`;
+      const url = `${proto}://${location.host}/ws?pin=${encodeURIComponent(pin)}`;
       ws = new WebSocket(url);
       ws.onopen = () => {
+        opened = true;
         document.getElementById('dot').classList.remove('off');
         document.getElementById('status').textContent = 'Connected';
         document.getElementById('pinModal').classList.remove('show');
+        document.getElementById('pinHint').textContent = '6-digit PIN shown in GlassTube Settings → LAN Remote';
       };
       ws.onmessage = ev => {
         try { render(JSON.parse(ev.data)); } catch {}
       };
-      ws.onclose = ev => {
+      ws.onclose = () => {
         document.getElementById('dot').classList.add('off');
-        if (ev.code === 4401 || ev.code === 1006) {
-          fetch('/api/now-playing').then(r => {
-            if (r.headers.get('x-glasstube-pin-required') === '1') {
-              document.getElementById('pinModal').classList.add('show');
-            }
-          }).catch(() => {});
+        if (!opened) {
+          document.getElementById('status').textContent = 'Invalid PIN or Locked Out';
+          document.getElementById('pinHint').textContent = 'Wrong PIN or temporary 60s lockout (max 5 tries). Check GlassTube Settings.';
+          document.getElementById('pinModal').classList.add('show');
+          return;
         }
         document.getElementById('status').textContent = 'Reconnecting…';
-        setTimeout(connect, 1800);
+        setTimeout(connect, 2200);
       };
     }
 

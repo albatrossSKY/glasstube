@@ -54,30 +54,117 @@ jobs:
       - name: Build release binary
         run: cargo build --release --locked -p gt-app --target ${{ matrix.target }}
 
+      - name: Sign Windows binary (Authenticode)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+        run: |
+          $exe = "target\${{ matrix.target }}\release\glasstube.exe"
+          if ([string]::IsNullOrWhiteSpace($env:WINDOWS_CERT_PFX_BASE64) -or [string]::IsNullOrWhiteSpace($env:WINDOWS_CERT_PASSWORD)) {
+            Write-Host "::notice::WINDOWS_CERT_PFX_BASE64 / WINDOWS_CERT_PASSWORD secrets not set — shipping unsigned Windows binary (see docs/RELEASE_SIGNING.md)."
+            exit 0
+          }
+          $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" -ErrorAction SilentlyContinue |
+            Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+          if (-not $signtool) {
+            throw "signtool.exe not found on Windows runner"
+          }
+          $pfxPath = Join-Path $env:RUNNER_TEMP "glasstube-codesign.pfx"
+          try {
+            [System.IO.File]::WriteAllBytes($pfxPath, [System.Convert]::FromBase64String($env:WINDOWS_CERT_PFX_BASE64))
+            & $signtool sign /f $pfxPath /p $env:WINDOWS_CERT_PASSWORD /fd SHA256 /tr "http://timestamp.digicert.com" /td SHA256 /d "GlassTube" /du "https://github.com/albatrossSKY/glasstube" $exe
+            if ($LASTEXITCODE -ne 0) { throw "signtool sign failed with exit code $LASTEXITCODE" }
+            & $signtool verify /pa /v $exe
+            if ($LASTEXITCODE -ne 0) { throw "signtool verify failed with exit code $LASTEXITCODE" }
+            Write-Host "Successfully signed and verified $exe"
+          } finally {
+            if (Test-Path $pfxPath) { Remove-Item -Force $pfxPath }
+          }
+
       - name: Package Windows portable zip
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
-          Compress-Archive -Path "target\${{ matrix.target }}\release\glasstube.exe", "README.md" -DestinationPath "dist\${{ matrix.artifact }}.zip" -Force
+          Compress-Archive -Path "target\${{ matrix.target }}\release\glasstube.exe", "README.md", "LICENSE-MIT", "LICENSE-APACHE" -DestinationPath "dist\${{ matrix.artifact }}.zip" -Force
 
       - name: Package Linux tar.gz and .deb
         if: runner.os == 'Linux'
         run: |
           mkdir -p dist
           VERSION="${GITHUB_REF_NAME#v}"
-          VERSION="${VERSION:-0.1.0}"
+          VERSION="${VERSION:-0.2.0}"
           tar -czf "dist/${{ matrix.artifact }}.tar.gz" -C "target/${{ matrix.target }}/release" glasstube -C "../../../packaging/linux" glasstube.desktop
           bash packaging/linux/build-deb.sh "$VERSION" amd64 "target/${{ matrix.target }}/release/glasstube"
 
-      - name: Package macOS .app bundle & .dmg
+      - name: Package, Sign & Notarize macOS .app bundle & .dmg
         if: runner.os == 'macOS'
+        env:
+          APPLE_CERT_P12_BASE64: ${{ secrets.APPLE_CERT_P12_BASE64 }}
+          APPLE_CERT_PASSWORD: ${{ secrets.APPLE_CERT_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
         run: |
+          set -euo pipefail
           mkdir -p dist "GlassTube.app/Contents/MacOS" "GlassTube.app/Contents/Resources"
           cp "target/${{ matrix.target }}/release/glasstube" "GlassTube.app/Contents/MacOS/glasstube"
           chmod +x "GlassTube.app/Contents/MacOS/glasstube"
           cp packaging/macos/Info.plist "GlassTube.app/Contents/Info.plist"
-          hdiutil create -volname "GlassTube" -srcfolder "GlassTube.app" -ov -format UDZO "dist/${{ matrix.artifact }}.dmg"
+
+          DMG_PATH="dist/${{ matrix.artifact }}.dmg"
+
+          if [[ -n "${APPLE_CERT_P12_BASE64}" && -n "${APPLE_CERT_PASSWORD}" ]]; then
+            KEYCHAIN_PATH="${RUNNER_TEMP}/glasstube-sign.keychain-db"
+            KEYCHAIN_PASS="$(uuidgen)"
+            P12_PATH="${RUNNER_TEMP}/glasstube-dev-id.p12"
+            cleanup() {
+              security delete-keychain "$KEYCHAIN_PATH" 2>/dev/null || true
+              rm -f "$P12_PATH"
+            }
+            trap cleanup EXIT
+
+            echo "${APPLE_CERT_P12_BASE64}" | base64 --decode > "$P12_PATH"
+            security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+            security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security import "$P12_PATH" -P "$APPLE_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security list-keychain -d user -s "$KEYCHAIN_PATH"
+
+            IDENTITY="$(security find-identity -v -p codesigning "$KEYCHAIN_PATH" | awk -F'"' '/Developer ID Application/ {print $2; exit}')"
+            if [[ -z "$IDENTITY" ]]; then
+              echo "::error::No 'Developer ID Application' identity found in imported .p12 certificate."
+              exit 1
+            fi
+
+            echo "Signing GlassTube.app with Developer ID identity: $IDENTITY"
+            codesign --force --deep --options runtime --timestamp --sign "$IDENTITY" GlassTube.app
+            codesign --verify --deep --strict --verbose=2 GlassTube.app
+
+            hdiutil create -volname "GlassTube" -srcfolder "GlassTube.app" -ov -format UDZO "$DMG_PATH"
+            codesign --force --timestamp --sign "$IDENTITY" "$DMG_PATH"
+
+            if [[ -n "${APPLE_ID}" && -n "${APPLE_TEAM_ID}" && -n "${APPLE_APP_PASSWORD}" ]]; then
+              echo "Submitting $DMG_PATH for Apple Notarization..."
+              xcrun notarytool submit "$DMG_PATH" \
+                --apple-id "$APPLE_ID" \
+                --team-id "$APPLE_TEAM_ID" \
+                --password "$APPLE_APP_PASSWORD" \
+                --wait
+              xcrun stapler staple "$DMG_PATH"
+              xcrun stapler validate "$DMG_PATH"
+              echo "Successfully signed, notarized, and stapled $DMG_PATH"
+            else
+              echo "::notice::Developer ID signed, but APPLE_ID / APPLE_TEAM_ID / APPLE_APP_PASSWORD not set — skipping notarization."
+            fi
+          else
+            echo "::notice::APPLE_CERT_P12_BASE64 / APPLE_CERT_PASSWORD secrets not set — applying ad-hoc macOS signature (see docs/RELEASE_SIGNING.md)."
+            codesign --force --deep --sign - GlassTube.app
+            hdiutil create -volname "GlassTube" -srcfolder "GlassTube.app" -ov -format UDZO "$DMG_PATH"
+          fi
 
       - name: Upload release artifacts
         uses: actions/upload-artifact@v4
