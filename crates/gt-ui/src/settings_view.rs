@@ -863,10 +863,14 @@ fn show_wake_alarms_section(app: &mut GlassTubeApp, ui: &mut Ui) {
 
                 ui.horizontal(|ui| {
                     ui.caption("Label");
-                    Fill::new().min(140.0).max(260.0).show(ui, |ui| {
+                    Fill::new().min(140.0).max(280.0).show(ui, |ui| {
                         ui.add(TextEdit::new(&mut app.alarm_draft.label).hint("Morning Wake-Up"));
                     });
-                    ui.space(10.0);
+                });
+
+                ui.space(6.0);
+                ui.horizontal(|ui| {
+                    ui.caption("Time");
                     ui.strong(&app.alarm_draft.time_string());
                     if ui.button("-1h").clicked() {
                         app.alarm_draft.hour = (app.alarm_draft.hour + 23) % 24;
@@ -901,7 +905,10 @@ fn show_wake_alarms_section(app: &mut GlassTubeApp, ui: &mut Ui) {
                             app.alarm_draft.days_mask ^= bit;
                         }
                     }
-                    ui.space(6.0);
+                });
+                ui.space(4.0);
+                ui.horizontal(|ui| {
+                    ui.caption("Presets");
                     if ui.button("Weekdays").clicked() {
                         app.alarm_draft.days_mask = 0b001_1111;
                     }
@@ -1001,13 +1008,15 @@ fn show_wake_alarms_section(app: &mut GlassTubeApp, ui: &mut Ui) {
                             app.alarm_draft.fade_in_secs = secs;
                         }
                     }
-                    ui.space(10.0);
+                });
+                ui.space(6.0);
+                ui.horizontal(|ui| {
                     ui.caption(&format!(
                         "Target Volume ({:.0}%)",
                         app.alarm_draft.target_volume * 100.0
                     ));
                     ui.add(
-                        Slider::new(&mut app.alarm_draft.target_volume, 0.15..=1.0).width(140.0),
+                        Slider::new(&mut app.alarm_draft.target_volume, 0.15..=1.0).width(160.0),
                     );
                 });
 
