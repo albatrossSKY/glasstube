@@ -42,18 +42,23 @@ pub(crate) fn kill_child(slot: &mut Option<Child>) {
     }
 }
 
+pub(crate) fn downsample_telemetry_bands(bands_64: &[f32; 64]) -> [f32; 32] {
+    let mut bands = [0.0f32; 32];
+    for (i, dst) in bands.iter_mut().enumerate() {
+        let a = bands_64.get(i * 2).copied().unwrap_or(0.0);
+        let b = bands_64.get(i * 2 + 1).copied().unwrap_or(a);
+        *dst = ((a + b) * 0.5).clamp(0.0, 1.0);
+    }
+    bands
+}
+
 pub(crate) fn build_control_bus_snapshot(
     playback: &PlaybackController,
     lyrics_click_through: bool,
 ) -> ControlBusSnapshot {
     let snap = playback.current_snapshot();
     let cur = playback.current_media_item();
-    let mut bands = [0.0f32; 32];
-    for (i, dst) in bands.iter_mut().enumerate() {
-        let a = playback.last_telemetry.bands[i * 2];
-        let b = playback.last_telemetry.bands[i * 2 + 1];
-        *dst = ((a + b) * 0.5).clamp(0.0, 1.0);
-    }
+    let bands = downsample_telemetry_bands(&playback.last_telemetry.bands_64);
 
     let (lyric_current, lyric_next) = if let Some(doc) = &playback.current_lyrics {
         if doc.is_instrumental {
@@ -190,5 +195,22 @@ pub(crate) async fn finalize_sign_in(
                 },
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn downsamples_64_band_telemetry_to_32_without_out_of_bounds() {
+        let mut src = [0.0f32; 64];
+        for (i, v) in src.iter_mut().enumerate() {
+            *v = i as f32 / 63.0;
+        }
+        let out = downsample_telemetry_bands(&src);
+        assert_eq!(out.len(), 32);
+        assert!((out[0] - (0.5 / 63.0)).abs() < 1e-4);
+        assert!(out[31] <= 1.0 && out[31] > 0.95);
     }
 }

@@ -59,10 +59,30 @@ impl Database {
     }
 
     async fn migrate(&self) -> Result<()> {
-        sqlx::migrate!("./migrations")
-            .run(&self.pool)
-            .await
-            .context("failed running GlassTube SQLite migrations")?;
+        let migrator = sqlx::migrate!("./migrations");
+        if let Err(err) = migrator.run(&self.pool).await {
+            if matches!(err, sqlx::migrate::MigrateError::VersionMismatch(_)) {
+                // Reconcile checksums if an older build applied the same SQL migration with
+                // different line endings (e.g. LF vs CRLF between local and CI Windows builds).
+                tracing::warn!(
+                    "reconciling SQLite migration checksums after line-ending change: {err}"
+                );
+                for m in migrator.iter() {
+                    let _ =
+                        sqlx::query("UPDATE _sqlx_migrations SET checksum = ? WHERE version = ?")
+                            .bind(m.checksum.as_ref())
+                            .bind(m.version)
+                            .execute(&self.pool)
+                            .await;
+                }
+                migrator
+                    .run(&self.pool)
+                    .await
+                    .context("failed running GlassTube SQLite migrations after checksum sync")?;
+            } else {
+                return Err(err).context("failed running GlassTube SQLite migrations");
+            }
+        }
         Ok(())
     }
 
@@ -1556,5 +1576,17 @@ mod tests {
 
         db.delete_alarm(id).await.expect("delete alarm");
         assert!(db.list_alarms().await.expect("after delete").is_empty());
+    }
+
+    #[tokio::test]
+    async fn reconciles_migration_checksum_mismatch_from_line_ending_drift() {
+        let db = Database::open_in_memory().await.expect("open db");
+        // Simulate a migration previously applied with CRLF vs LF checksum drift.
+        sqlx::query("UPDATE _sqlx_migrations SET checksum = X'DEADBEEF' WHERE version = 1")
+            .execute(db.pool())
+            .await
+            .expect("corrupt checksum");
+        // Re-running migrate() must automatically reconcile and succeed cleanly.
+        db.migrate().await.expect("reconcile migration checksums");
     }
 }

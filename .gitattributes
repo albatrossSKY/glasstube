@@ -1,0 +1,2 @@
+# Keep SQL migration bytes identical across Windows/Linux/macOS so sqlx checksums never drift.
+*.sql text eol=lf

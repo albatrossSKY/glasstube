@@ -109,7 +109,7 @@ pub(crate) async fn run_backend_loop(cfg: BackendStartConfig) {
     let db = match Database::open(&paths.database_file()).await {
         Ok(db) => Some(Arc::new(db)),
         Err(err) => {
-            error!("failed opening SQLite database: {err}");
+            error!("failed opening SQLite database: {err:#}");
             None
         }
     };

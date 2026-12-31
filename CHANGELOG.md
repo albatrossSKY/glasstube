@@ -2,6 +2,14 @@
 
 All notable changes to **GlassTube** are documented in this file.
 
+## [0.3.1] — 2026-12-31
+
+### Fixed
+- **Critical startup runtime panic (`gt-runtime`)**: Fixed an index-out-of-bounds panic in `companions::build_control_bus_snapshot` that read `last_telemetry.bands[i * 2]` (32-element array) instead of `last_telemetry.bands_64` (64-element array), which crashed the background Tokio runtime on the first 80ms tick and blocked Sign In / playback commands.
+- **SQLite migration checksum resilience on upgrades**: Automatically reconcile `_sqlx_migrations` checksum drift caused by LF vs CRLF line-ending differences between local and CI builds, and enforce `*.sql text eol=lf` in `.gitattributes`.
+
+---
+
 ## [0.3.0] — 2026-12-31
 
 ### Added
