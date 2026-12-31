@@ -16,6 +16,7 @@ futures-util.workspace = true
 gt-artwork.workspace = true
 gt-audio.workspace = true
 gt-auth.workspace = true
+gt-cast.workspace = true
 gt-config.workspace = true
 gt-core.workspace = true
 gt-db.workspace = true

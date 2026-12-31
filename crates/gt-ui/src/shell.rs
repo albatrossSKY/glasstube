@@ -13,7 +13,7 @@ use crate::immersive::show_immersive_overlay;
 use crate::library_views::show_library_page;
 use crate::media::{show_full_text_tooltip, truncate_str};
 use crate::player_bar::show_player_bar;
-use crate::queue_drawer::{show_queue_drawer, show_signal_popover};
+use crate::queue_drawer::{show_cast_popover, show_queue_drawer, show_signal_popover};
 use crate::recap::show_recap_page;
 use crate::settings_view::show_settings_page;
 use crate::sound_lab::show_sound_lab_page;
@@ -297,6 +297,19 @@ pub fn show_main_shell(app: &mut GlassTubeApp, ctx: &mut Context) {
             ph,
         );
         show_signal_popover(app, ctx, pop_rect);
+    }
+
+    if app.show_cast_popover {
+        let pw = 400.0_f32.min(screen.width() - pad * 2.0);
+        let ph =
+            470.0_f32.min((screen.height() - top_inset - PLAYER_BAR_HEIGHT - pad * 3.0).max(200.0));
+        let pop_rect = rect(
+            (screen.max.x - pw - pad * 2.0).clamp(pad, screen.max.x - pw - pad),
+            (player_rect.min.y - ph - 12.0).max(content_top),
+            pw,
+            ph,
+        );
+        show_cast_popover(app, ctx, pop_rect);
     }
 
     if narrow {

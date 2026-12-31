@@ -1404,6 +1404,87 @@ fn milestone18_wake_up_alarm_editor_and_banner_e2e() {
     assert!(app.active_alarm.is_some());
 }
 
+#[test]
+fn milestone19_cast_popover_and_controls_e2e() {
+    let (cmd_tx, _cmd_rx) = mpsc::channel::<AppCommand>();
+    let (event_tx, event_rx) = mpsc::channel::<AppEvent>();
+    let waker: SharedWaker = Arc::new(Mutex::new(None));
+
+    let mut app = GlassTubeApp::new(
+        AppConfig::default(),
+        None,
+        AuthStatus::GuestPreview,
+        cmd_tx,
+        event_rx,
+        waker,
+    );
+
+    let devices = vec![
+        gt_core::CastDevice {
+            id: "chromecast:nest-1".into(),
+            name: "Living Room Nest Audio".into(),
+            model: Some("Google Nest Audio".into()),
+            protocol: gt_core::CastProtocol::Chromecast,
+            host: "192.168.1.40".into(),
+            port: 8009,
+            control_url: None,
+            rendering_control_url: None,
+        },
+        gt_core::CastDevice {
+            id: "dlna:avr-1".into(),
+            name: "Denon Home Theater".into(),
+            model: Some("AVR-X3800H".into()),
+            protocol: gt_core::CastProtocol::Dlna,
+            host: "192.168.1.50".into(),
+            port: 1400,
+            control_url: Some("http://192.168.1.50:1400/AVTransport".into()),
+            rendering_control_url: Some("http://192.168.1.50:1400/RenderingControl".into()),
+        },
+        gt_core::CastDevice {
+            id: "airplay:hp-1".into(),
+            name: "Studio Speakers".into(),
+            model: Some("AirPlay Receiver".into()),
+            protocol: gt_core::CastProtocol::AirPlay,
+            host: "192.168.1.60".into(),
+            port: 5000,
+            control_url: None,
+            rendering_control_url: None,
+        },
+    ];
+    event_tx
+        .send(AppEvent::CastStateUpdated(gt_core::CastState {
+            scanning: false,
+            active_device: Some(devices[0].clone()),
+            devices,
+            is_playing: true,
+            position_ms: 42_000,
+            duration_ms: 215_000,
+            volume: 0.72,
+            muted: false,
+            status_note: Some("Casting \"Digital Love\" to Living Room Nest Audio".into()),
+        }))
+        .expect("send cast state");
+
+    let mut ctx = Context::new();
+    app.setup(&mut ctx);
+    let frame = FrameInfo::default();
+    let mut t = 0.0;
+
+    app.show_cast_popover = true;
+    for _ in 0..8 {
+        t += 0.016;
+        ctx.begin_frame(vec2(1280.0, 820.0), 1.0, t, &[]);
+        app.update(&mut ctx, &frame);
+        ctx.end_frame();
+    }
+    assert!(
+        !ctx.wants_relayout(),
+        "Cast to Speakers & TVs popover must settle with zero flicker"
+    );
+    assert_eq!(app.cast_state.devices.len(), 3);
+    assert!(app.cast_state.active_device.is_some());
+}
+
 #[tokio::test]
 #[ignore = "live YouTube network probe run by scheduled playback-health workflow"]
 async fn playback_health_live_probe() {

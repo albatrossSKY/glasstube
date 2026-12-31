@@ -77,6 +77,8 @@ pub(crate) struct BackendState {
     pub(crate) remote_server: Option<RemoteServerHandle>,
     pub(crate) alarm_scheduler: AlarmScheduler,
     pub(crate) alarm_fade_done: bool,
+    pub(crate) cast_mgr: gt_cast::CastManager,
+    pub(crate) last_cast_video_id: Option<String>,
     pub(crate) cmd_tx_internal: tokio::sync::mpsc::UnboundedSender<AppCommand>,
     pub(crate) event_tx: mpsc::Sender<AppEvent>,
     pub(crate) waker: SharedWaker,
@@ -346,6 +348,8 @@ pub(crate) async fn run_backend_loop(cfg: BackendStartConfig) {
         emit(&event_tx, &waker, AppEvent::AlarmsLoaded(saved_alarms));
     }
 
+    let cast_mgr = gt_cast::CastManager::new(http.clone()).await;
+
     let mut state = BackendState {
         db,
         http,
@@ -370,6 +374,8 @@ pub(crate) async fn run_backend_loop(cfg: BackendStartConfig) {
         remote_server,
         alarm_scheduler,
         alarm_fade_done: false,
+        cast_mgr,
+        last_cast_video_id: None,
         cmd_tx_internal,
         event_tx,
         waker,
@@ -432,6 +438,7 @@ pub(crate) async fn run_backend_loop(cfg: BackendStartConfig) {
         }
     }
 
+    state.cast_mgr.disconnect().await;
     if let Some(srv) = state.remote_server.take() {
         srv.stop();
     }
@@ -561,6 +568,20 @@ impl BackendState {
                 AppEvent::ActiveAlarmUpdated(Some(ui_state)),
             );
         }
+
+        // Milestone 19: Keep active Cast speaker/TV synced with the current track & poll live position.
+        if self.cast_mgr.is_connected() {
+            let cur_vid = self
+                .playback
+                .current_media_item()
+                .and_then(|it| it.video_id.clone());
+            if cur_vid.is_some() && cur_vid != self.last_cast_video_id {
+                self.cast_current_track_if_connected().await;
+            }
+            if let Some(st) = self.cast_mgr.poll_status().await {
+                emit(&self.event_tx, &self.waker, AppEvent::CastStateUpdated(st));
+            }
+        }
         let current_item = self.playback.current_media_item().cloned();
         let snap = self.playback.current_snapshot().clone();
         self.os_media.update_playback(current_item.as_ref(), &snap);
@@ -647,6 +668,102 @@ impl BackendState {
             OsMediaEvent::Stop => self.playback.stop_playback(),
             OsMediaEvent::SeekToMs(ms) => self.playback.seek_to_ms(ms),
             OsMediaEvent::Raise => emit(&self.event_tx, &self.waker, AppEvent::ShowMainWindow),
+        }
+    }
+
+    pub(crate) async fn cast_current_track_if_connected(&mut self) {
+        if !self.cast_mgr.is_connected() {
+            return;
+        }
+        let Some(item) = self.playback.current_media_item().cloned() else {
+            return;
+        };
+        let Some(vid) = item.video_id.clone() else {
+            return;
+        };
+        self.last_cast_video_id = Some(vid.clone());
+        // Pause local desktop speaker output so the desktop app acts as the Cast controller.
+        self.playback
+            .set_playing(false, self.current_session.as_ref());
+
+        let resolved = if let Some(local_path) = vid.strip_prefix("local:") {
+            let path = std::path::Path::new(local_path);
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("flac")
+                .to_ascii_lowercase();
+            let (codec, mime) = match ext.as_str() {
+                "mp3" => (gt_core::AudioCodec::Mp3, "audio/mpeg"),
+                "m4a" | "aac" => (gt_core::AudioCodec::Aac, "audio/mp4"),
+                "ogg" | "opus" => (gt_core::AudioCodec::Opus, "audio/ogg"),
+                "wav" => (gt_core::AudioCodec::Pcm, "audio/wav"),
+                _ => (gt_core::AudioCodec::Flac, "audio/flac"),
+            };
+            Ok(gt_core::ResolvedStream {
+                video_id: vid.clone(),
+                url: String::new(),
+                mime_type: mime.to_string(),
+                codec,
+                itag: 0,
+                bitrate_bps: 1_411_000,
+                sample_rate_hz: 44_100,
+                bit_depth: Some(16),
+                channels: 2,
+                content_length: std::fs::metadata(path).ok().map(|m| m.len()),
+                duration_ms: None,
+                local_file_path: Some(local_path.to_string()),
+                loudness_db: None,
+                expires_at_epoch: None,
+                playback_tracking_url: None,
+                watchtime_tracking_url: None,
+                resolver_source: "LocalFile".into(),
+            })
+        } else {
+            let resolver = gt_resolver::CompositeResolver::new(self.http.clone());
+            resolver
+                .resolve(
+                    &vid,
+                    self.playback.quality,
+                    self.current_session.as_ref(),
+                    false,
+                )
+                .await
+                .map_err(|e| anyhow::anyhow!("{e}"))
+        };
+
+        match resolved {
+            Ok(stream) => match self.cast_mgr.play_stream(&item, &stream).await {
+                Ok(state) => {
+                    emit(
+                        &self.event_tx,
+                        &self.waker,
+                        AppEvent::CastStateUpdated(state),
+                    );
+                }
+                Err(err) => {
+                    warn!("Cast play_stream failed: {err}");
+                    emit(
+                        &self.event_tx,
+                        &self.waker,
+                        AppEvent::Toast {
+                            message: format!("Cast playback error: {err}"),
+                            is_error: true,
+                        },
+                    );
+                }
+            },
+            Err(err) => {
+                warn!("Cast stream resolve failed: {err}");
+                emit(
+                    &self.event_tx,
+                    &self.waker,
+                    AppEvent::Toast {
+                        message: format!("Could not resolve stream for Cast: {err}"),
+                        is_error: true,
+                    },
+                );
+            }
         }
     }
 

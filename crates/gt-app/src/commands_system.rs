@@ -128,6 +128,137 @@ impl BackendState {
                 );
                 false
             }
+            // --- Milestone 19: Cast to Speakers & TVs ---
+            AppCommand::DiscoverCastDevices => {
+                let mut scanning_state = self.cast_mgr.state();
+                scanning_state.scanning = true;
+                scanning_state.status_note =
+                    Some("Scanning Wi-Fi for Chromecast, AirPlay & DLNA…".into());
+                emit(
+                    &self.event_tx,
+                    &self.waker,
+                    AppEvent::CastStateUpdated(scanning_state),
+                );
+                let state = self.cast_mgr.discover().await;
+                emit(
+                    &self.event_tx,
+                    &self.waker,
+                    AppEvent::CastStateUpdated(state),
+                );
+                false
+            }
+            AppCommand::ConnectCastDevice(device_id) => {
+                match self.cast_mgr.connect(&device_id).await {
+                    Ok(state) => {
+                        let name = state
+                            .active_device
+                            .as_ref()
+                            .map(|d| d.name.clone())
+                            .unwrap_or_else(|| "Speaker".into());
+                        self.playback
+                            .set_playing(false, self.current_session.as_ref());
+                        self.last_cast_video_id = None;
+                        emit(
+                            &self.event_tx,
+                            &self.waker,
+                            AppEvent::CastStateUpdated(state),
+                        );
+                        emit(
+                            &self.event_tx,
+                            &self.waker,
+                            AppEvent::Toast {
+                                message: format!(
+                                    "Connected to {name} — GlassTube is now controlling playback."
+                                ),
+                                is_error: false,
+                            },
+                        );
+                        self.cast_current_track_if_connected().await;
+                    }
+                    Err(err) => {
+                        emit(
+                            &self.event_tx,
+                            &self.waker,
+                            AppEvent::Toast {
+                                message: format!("Could not connect to speaker/TV: {err}"),
+                                is_error: true,
+                            },
+                        );
+                    }
+                }
+                false
+            }
+            AppCommand::DisconnectCast => {
+                let state = self.cast_mgr.disconnect().await;
+                self.last_cast_video_id = None;
+                emit(
+                    &self.event_tx,
+                    &self.waker,
+                    AppEvent::CastStateUpdated(state),
+                );
+                emit(
+                    &self.event_tx,
+                    &self.waker,
+                    AppEvent::Toast {
+                        message: "Disconnected from Cast device — returned audio to desktop."
+                            .into(),
+                        is_error: false,
+                    },
+                );
+                false
+            }
+            AppCommand::CastSetVolume(vol) => {
+                if let Ok(state) = self.cast_mgr.set_volume(vol).await {
+                    emit(
+                        &self.event_tx,
+                        &self.waker,
+                        AppEvent::CastStateUpdated(state),
+                    );
+                }
+                false
+            }
+            AppCommand::TogglePlayPause if self.cast_mgr.is_connected() => {
+                let next = !self.cast_mgr.state().is_playing;
+                if let Ok(state) = self.cast_mgr.set_playing(next).await {
+                    emit(
+                        &self.event_tx,
+                        &self.waker,
+                        AppEvent::CastStateUpdated(state),
+                    );
+                }
+                false
+            }
+            AppCommand::SeekToMs(ms) if self.cast_mgr.is_connected() => {
+                if let Ok(state) = self.cast_mgr.seek(ms).await {
+                    emit(
+                        &self.event_tx,
+                        &self.waker,
+                        AppEvent::CastStateUpdated(state),
+                    );
+                }
+                false
+            }
+            AppCommand::SetVolume(vol) if self.cast_mgr.is_connected() => {
+                if let Ok(state) = self.cast_mgr.set_volume(vol).await {
+                    emit(
+                        &self.event_tx,
+                        &self.waker,
+                        AppEvent::CastStateUpdated(state),
+                    );
+                }
+                false
+            }
+            AppCommand::ToggleMute if self.cast_mgr.is_connected() => {
+                let next = !self.cast_mgr.state().muted;
+                if let Ok(state) = self.cast_mgr.set_muted(next).await {
+                    emit(
+                        &self.event_tx,
+                        &self.waker,
+                        AppEvent::CastStateUpdated(state),
+                    );
+                }
+                false
+            }
             other => self.handle_system_or_playback_inner(other).await,
         }
     }

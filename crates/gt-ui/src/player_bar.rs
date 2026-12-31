@@ -448,8 +448,36 @@ pub(crate) fn show_player_bar(app: &mut GlassTubeApp, ctx: &mut Context, bar_rec
                     app.navigate_to(NavSection::Visualizer);
                 }
 
+                // Cast to Speakers & TVs button (Chromecast, AirPlay, DLNA)
+                if bar_rect.width() >= 960.0 {
+                    let casting = app.cast_state.active_device.is_some();
+                    let cast_btn = if casting || app.show_cast_popover {
+                        Button::new("Cast").small().prominent()
+                    } else {
+                        Button::new("Cast").small()
+                    };
+                    let cast_r = ui.add(cast_btn);
+                    ui.ctx.access_label(cast_r.id, "Cast to Speakers and TVs");
+                    let cast_tip = app
+                        .cast_state
+                        .active_device
+                        .as_ref()
+                        .map(|d| format!("Casting to {} ({})", d.name, d.protocol.label()))
+                        .unwrap_or_else(|| {
+                            "Cast audio to Chromecast, AirPlay, or DLNA speakers & TVs".into()
+                        });
+                    show_full_text_tooltip(ui, &cast_r, &cast_tip);
+                    if cast_r.clicked() {
+                        app.show_cast_popover = !app.show_cast_popover;
+                        if app.show_cast_popover {
+                            app.show_signal_popover = false;
+                            app.send_command(AppCommand::DiscoverCastDevices);
+                        }
+                    }
+                }
+
                 // Floating Mini-Player & Desktop Floating Lyrics companion toggles
-                if bar_rect.width() >= 1240.0 {
+                if bar_rect.width() >= 1320.0 {
                     let mini_btn = if app.mini_player_open {
                         Button::new("Mini").small().prominent()
                     } else {

@@ -959,3 +959,289 @@ async fn capture_v02_feature_screenshots() {
         &out_dir.join("11-companions-remote-qr.png"),
     );
 }
+
+#[test]
+#[ignore = "captures live GPU screenshots showcasing v0.3.0 Cast, Wake-Up Alarm & Playback Health"]
+fn capture_v03_feature_screenshots() {
+    use gt_core::{BitPerfectStatus, GlassThemePreset, MediaItem, QueueState, RepeatMode};
+
+    let out_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("docs")
+        .join("screenshots");
+    std::fs::create_dir_all(&out_dir).expect("create docs/screenshots");
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+
+    let (home_feed, album_detail, art_payloads) = rt.block_on(async {
+        let http = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(8))
+            .timeout(std::time::Duration::from_secs(20))
+            .build()
+            .expect("reqwest client");
+        let api = InnerTubeClient::new(http.clone(), None);
+        let home_feed = api.browse_home(None, None).await.unwrap_or_default();
+        let album_detail = api
+            .browse_detail("MPREb_4pL8gzRtw1p", None, None)
+            .await
+            .ok();
+
+        let mut urls: Vec<String> = Vec::new();
+        for s in &home_feed.shelves {
+            for it in s.items.iter().take(8) {
+                if let Some(u) = &it.thumbnail_url {
+                    urls.push(u.clone());
+                }
+            }
+        }
+        if let Some(det) = &album_detail {
+            for t in det.tracks.iter().take(6) {
+                if let Some(u) = &t.thumbnail_url {
+                    urls.push(u.clone());
+                }
+            }
+        }
+        urls.sort();
+        urls.dedup();
+        urls.truncate(18);
+
+        let cache = ArtworkCache::new(
+            http,
+            std::env::temp_dir().join("glasstube-v03-shots-artwork"),
+        );
+        let mut payloads = Vec::new();
+        for url in urls {
+            if let Ok(p) = cache.fetch(&url, 512).await {
+                payloads.push(p);
+            }
+        }
+        (home_feed, album_detail, payloads)
+    });
+
+    let mut host = Headless::new(WIDTH, HEIGHT, 1.0).expect("GPU headless renderer");
+    let (cmd_tx, _cmd_rx) = mpsc::channel::<AppCommand>();
+    let (ev_tx, ev_rx) = mpsc::channel::<AppEvent>();
+    let waker: SharedWaker = Arc::new(Mutex::new(None));
+
+    let cfg = AppConfig {
+        glass_theme: GlassThemePreset::FrostedObsidian,
+        dynamic_artwork_colors: true,
+        remote_enabled: true,
+        remote_port: 17990,
+        remote_pin: "482916".into(),
+        ..Default::default()
+    };
+
+    let mut app = GlassTubeApp::new(cfg, None, AuthStatus::GuestPreview, cmd_tx, ev_rx, waker);
+    app.window_chrome = gt_platform::WindowChromeHandle::headless_custom_titlebar();
+    app.setup(&mut host.ctx);
+
+    for p in art_payloads {
+        let _ = ev_tx.send(AppEvent::ArtworkLoaded(p));
+    }
+    let _ = ev_tx.send(AppEvent::HomeLoaded {
+        page: home_feed,
+        append: false,
+        chip_params: None,
+    });
+
+    let tracks_vec: Vec<MediaItem> = album_detail
+        .as_ref()
+        .map(|d| d.tracks.clone())
+        .unwrap_or_default();
+    let hero = tracks_vec
+        .get(2)
+        .or_else(|| tracks_vec.first())
+        .cloned()
+        .unwrap_or_else(|| MediaItem {
+            kind: MediaKind::Song,
+            title: "Giorgio by Moroder".into(),
+            subtitle: "Daft Punk • Random Access Memories".into(),
+            video_id: Some("zhl-Cs1-sG4".into()),
+            ..Default::default()
+        });
+    let queue_items: Vec<QueueItem> = tracks_vec
+        .iter()
+        .take(8)
+        .enumerate()
+        .map(|(i, t)| QueueItem {
+            queue_id: i as u64 + 1,
+            item: t.clone(),
+        })
+        .collect();
+    let _ = ev_tx.send(AppEvent::QueueUpdated(QueueState {
+        items: queue_items,
+        current_index: Some(2.min(tracks_vec.len().saturating_sub(1))),
+        shuffle: false,
+        repeat: RepeatMode::Off,
+        autoplay: true,
+        radio_chips: Vec::new(),
+        active_radio_params: None,
+        sleep_timer_remaining_secs: Some(24 * 60 + 15),
+    }));
+    let _ = ev_tx.send(AppEvent::PlaybackUpdated(PlaybackSnapshot {
+        status: PlaybackStatus::Playing,
+        position_ms: 94_000,
+        duration_ms: 256_000,
+        buffered_fraction: 0.9,
+        muted: false,
+        loudness_db: Some(-1.4),
+        output_device: Some("Living Room Nest Audio (Cast)".into()),
+        resolver_source: Some("InnerTube/ANDROID_VR".into()),
+        bit_perfect_status: BitPerfectStatus::default(),
+        signal_path: SignalPathInfo {
+            source_label: "YouTube Music".into(),
+            codec: "Opus".into(),
+            sample_rate_hz: 48_000,
+            bit_depth: None,
+            bitrate_kbps: Some(160),
+            bit_perfect_intact: false,
+        },
+        ab_loop_start_ms: None,
+        ab_loop_end_ms: None,
+        last_error: None,
+    }));
+
+    // Shot 12: Cast to Speakers & TVs floating Liquid Glass popover (Chromecast + DLNA + AirPlay)
+    let cast_devices = vec![
+        gt_core::CastDevice {
+            id: "chromecast:nest-living".into(),
+            name: "Living Room Nest Audio".into(),
+            model: Some("Google Nest Audio".into()),
+            protocol: gt_core::CastProtocol::Chromecast,
+            host: "192.168.1.42".into(),
+            port: 8009,
+            control_url: None,
+            rendering_control_url: None,
+        },
+        gt_core::CastDevice {
+            id: "dlna:denon-avr".into(),
+            name: "Denon Home Theater".into(),
+            model: Some("AVR-X3800H".into()),
+            protocol: gt_core::CastProtocol::Dlna,
+            host: "192.168.1.54".into(),
+            port: 1400,
+            control_url: Some("http://192.168.1.54:1400/AVTransport".into()),
+            rendering_control_url: Some("http://192.168.1.54:1400/RenderingControl".into()),
+        },
+        gt_core::CastDevice {
+            id: "airplay:studio-pair".into(),
+            name: "Studio Speakers".into(),
+            model: Some("AirPlay Receiver".into()),
+            protocol: gt_core::CastProtocol::AirPlay,
+            host: "192.168.1.68".into(),
+            port: 5000,
+            control_url: None,
+            rendering_control_url: None,
+        },
+    ];
+    let _ = ev_tx.send(AppEvent::CastStateUpdated(gt_core::CastState {
+        scanning: false,
+        active_device: Some(cast_devices[0].clone()),
+        devices: cast_devices,
+        is_playing: true,
+        position_ms: 94_000,
+        duration_ms: 256_000,
+        volume: 0.74,
+        muted: false,
+        status_note: Some(format!(
+            "Casting \"{}\" to Living Room Nest Audio",
+            hero.title
+        )),
+    }));
+
+    let _ = ev_tx.send(AppEvent::PlaybackHealthUpdated(
+        gt_core::PlaybackHealthReport {
+            healthy: true,
+            checked_at_utc: "2026-12-31T13:37:00Z".into(),
+            probe_video_id: "M7lc1UVf-VE".into(),
+            resolver_source: Some("InnerTube/IOS_PRODUCER".into()),
+            codec: Some("AAC".into()),
+            itag: Some(140),
+            bitrate_kbps: Some(129),
+            http_status: Some(206),
+            bytes_probed: 65536,
+            container_valid: true,
+            latency_ms: 384,
+            summary: "Healthy — resolved AAC (129 kbps, itag 140) and verified 64 KB audio header in 384 ms.".into(),
+            error_category: None,
+            guidance: None,
+        },
+    ));
+    let _ = ev_tx.send(AppEvent::AlarmsLoaded(vec![
+        gt_core::WakeAlarm {
+            id: 1,
+            label: "Weekday Morning Coffee".into(),
+            enabled: true,
+            hour: 7,
+            minute: 0,
+            days_mask: 0b001_1111,
+            source_kind: gt_core::AlarmSourceKind::Playlist,
+            source_id: "VLPL_MORNING".into(),
+            source_title: "Morning Acoustic & Lo-Fi".into(),
+            fade_in_secs: 45,
+            target_volume: 0.75,
+            shuffle: true,
+        },
+        gt_core::WakeAlarm {
+            id: 2,
+            label: "Weekend Jazz Vinyl".into(),
+            enabled: true,
+            hour: 9,
+            minute: 15,
+            days_mask: 0b110_0000,
+            source_kind: gt_core::AlarmSourceKind::SearchRadio,
+            source_id: "Sunday Morning Jazz".into(),
+            source_title: "Sunday Morning Jazz".into(),
+            fade_in_secs: 90,
+            target_volume: 0.65,
+            shuffle: false,
+        },
+    ]));
+    let _ = ev_tx.send(AppEvent::ActiveAlarmUpdated(Some(
+        gt_core::ActiveAlarmState {
+            alarm_id: 1,
+            label: "Weekday Morning Coffee".into(),
+            source_title: "Morning Acoustic & Lo-Fi".into(),
+            fade_progress: 0.62,
+            snoozed_until_label: None,
+        },
+    )));
+
+    host.step(&mut app, 1.0 / 60.0, &[]);
+    if let Some(url) = hero.thumbnail_url.as_deref() {
+        app.active_palette = app.artwork.get_palette(url);
+    }
+
+    app.navigate_to(NavSection::Home);
+    app.show_cast_popover = true;
+    app.show_queue = false;
+    save_shot(
+        &mut host,
+        &mut app,
+        &out_dir.join("12-cast-speakers-tvs.png"),
+    );
+
+    // Shot 13: Settings — Playback Health Diagnostics & Wake-Up Alarm Scheduler
+    app.show_cast_popover = false;
+    app.show_alarm_editor = true;
+    app.navigate_to(NavSection::Settings);
+    host.step(&mut app, 1.0 / 60.0, &[]);
+    host.step(
+        &mut app,
+        1.0 / 60.0,
+        &[
+            rust_glass::input::Event::PointerMoved(rust_glass::vec2(720.0, 450.0)),
+            rust_glass::input::Event::Scroll(rust_glass::vec2(0.0, -2400.0)),
+        ],
+    );
+    save_shot(
+        &mut host,
+        &mut app,
+        &out_dir.join("13-wake-alarm-health-diagnostics.png"),
+    );
+}

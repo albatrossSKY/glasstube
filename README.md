@@ -20,7 +20,15 @@
 
 ---
 
-## What's New in v0.2.0
+## What's New in v0.3.0
+
+- **Cast to Speakers & TVs (`gt-cast`)**: Pure-Rust network casting to **Chromecast**, **DLNA / UPnP MediaRenderers** (Sonos, AVRs, Smart TVs), and **AirPlay 1 (RAOP)** speakers — with a built-in LAN HTTP audio proxy supporting both YouTube Music streams and local Hi-Res FLAC files, plus a floating Liquid Glass Player Bar Cast controller.
+- **Wake-Up Alarm (Partner to Sleep Timer)**: Schedule any YouTube Music playlist, station, or queue to start at a chosen local time with a smooth quadratic volume fade-in ramp (`15s–180s`), weekday repeat presets, **Snooze (9m)**, and background System Tray scheduling.
+- **Playback Health Check & Privacy-Safe Diagnostics**: One-click live YouTube stream + 64 KB Range/container health probe, actionable in-app stream error banner, **Copy Diagnostics** (auto-redacts cookies, PINs, tokens, IPs & signed URLs), and a daily scheduled GitHub Actions health workflow.
+- **Security Hardening, Dual Licensing & Release Signing**: Locked-down Phone LAN Web Remote with mandatory auto-generated 6-digit PINs, strict `Origin` header verification, restricted CORS, and 5-attempt/60s brute-force lockout; added `LICENSE-APACHE`; wired Windows Authenticode & macOS Developer ID signing + Apple Notarization into `.github/workflows/release.yml` (see [`docs/RELEASE_SIGNING.md`](docs/RELEASE_SIGNING.md)).
+- **Modular Codebase Architecture**: Split `gt-app/src/main.rs` and `gt-ui/src/shell.rs` into focused submodules for safer, cleaner maintenance.
+
+## Highlights from v0.2.0
 
 - **Full-Screen Generative Graphic Visualizer Studio (`gt-visualizer`)**: Custom `wgpu` WGSL ping-pong feedback GPU renderer (with multi-threaded CPU fallback), **10 distinct reactive scenes** (*Feedback Dream*, *Smashing Acid Fractals*, *Vector Echoes*, *Circular Album Halo*, *Aurora Ribbons*, *Spiral Bloom*, *Spectrum Starburst*, *Prism Cathedral*, *Liquid Drift*, *Matrix LED*), live GPU preset thumbnails, 64-band FFT + spectral-flux beat & BPM detection, live parameter inspector with custom preset saving, and **True Full-Screen Cinema Mode (`F11`)** with auto-hiding Liquid Glass HUD.
 - **Glass Studio Themes & Power-User UX**: 5 curated optical material presets (*Frosted Obsidian*, *Warm Vinyl Amber*, *Crystal Ice*, *OLED Pitch Black*, *Synthwave Neon*) + Backdrop Intensity & Specular Rim Glow sliders, **Right-Click Liquid Glass Context Menus** everywhere (with inline *Add to Playlist* picker), **True Drag-and-Drop Queue Reordering**, and **Live Animated 3-Bar EQ Indicators**.
@@ -34,6 +42,20 @@
 ## Screenshots
 
 <table>
+  <tr>
+    <td width="50%">
+      <strong>Cast to Speakers &amp; TVs (Chromecast, DLNA &amp; AirPlay)</strong><br/>
+      <sub>Pure-Rust mDNS/SSDP speaker discovery, local LAN HTTP audio proxy, floating Liquid Glass Cast controller, and active Wake-Up Alarm fade-in banner.</sub>
+      <br/><br/>
+      <img src="docs/screenshots/12-cast-speakers-tvs.png" alt="GlassTube Cast to Speakers and TVs Popover and Wake-Up Alarm Banner"/>
+    </td>
+    <td width="50%">
+      <strong>Playback Health Diagnostics &amp; Wake-Up Alarm Scheduler</strong><br/>
+      <sub>One-click live YouTube stream/container health check, anonymized Copy Diagnostics, and persistent Wake-Up Alarms with weekday presets and smooth volume fade-in.</sub>
+      <br/><br/>
+      <img src="docs/screenshots/13-wake-alarm-health-diagnostics.png" alt="GlassTube Playback Health Diagnostics and Wake-Up Alarm Scheduler"/>
+    </td>
+  </tr>
   <tr>
     <td width="50%">
       <strong>Generative WGSL Visualizer Studio (10 Live GPU Scenes)</strong><br/>

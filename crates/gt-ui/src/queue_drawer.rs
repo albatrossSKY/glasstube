@@ -432,3 +432,122 @@ pub fn show_signal_popover(app: &mut GlassTubeApp, ctx: &mut Context, anchor_rec
                 });
         });
 }
+
+/// Renders the floating Liquid Glass "Cast to Speakers & TVs" popover (Chromecast, AirPlay, DLNA).
+pub fn show_cast_popover(app: &mut GlassTubeApp, ctx: &mut Context, pop_rect: Rect) {
+    Panel::new("cast_popover", pop_rect)
+        .order(Order::Popup)
+        .corner(Corner::Radius(20.0))
+        .padding(14.0)
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.strong("Cast to Speakers & TVs");
+                ui.spacer();
+                if app.cast_state.scanning {
+                    ui.spinner();
+                } else if ui.button("Scan Wi-Fi").clicked() {
+                    app.send_command(AppCommand::DiscoverCastDevices);
+                }
+                if ui.button("✕").clicked() {
+                    app.show_cast_popover = false;
+                }
+            });
+
+            if let Some(note) = &app.cast_state.status_note {
+                ui.space(4.0);
+                ui.caption(note);
+            } else {
+                ui.space(4.0);
+                ui.caption("Chromecast, AirPlay, and DLNA speakers & TVs on your Wi-Fi.");
+            }
+
+            if let Some(active) = app.cast_state.active_device.clone() {
+                ui.space(8.0);
+                ui.card(|ui| {
+                    ui.horizontal(|ui| {
+                        ui.strong(&active.name);
+                        ui.spacer();
+                        ui.caption(active.protocol.label());
+                    });
+                    ui.caption(&format!(
+                        "{}:{}  •  {}",
+                        active.host,
+                        active.port,
+                        if app.cast_state.is_playing {
+                            "Playing on speaker"
+                        } else {
+                            "Paused"
+                        }
+                    ));
+                    ui.space(6.0);
+                    let mut cast_vol = app.cast_state.volume;
+                    ui.horizontal(|ui| {
+                        ui.caption(&format!("Volume {:.0}%", cast_vol * 100.0));
+                        let vr = ui.add(Slider::new(&mut cast_vol, 0.0..=1.0).width(170.0));
+                        if vr.changed {
+                            app.cast_state.volume = cast_vol;
+                            app.send_command(AppCommand::CastSetVolume(cast_vol));
+                        }
+                    });
+                    ui.space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .prominent_button(if app.cast_state.is_playing {
+                                "Pause"
+                            } else {
+                                "Play"
+                            })
+                            .clicked()
+                        {
+                            app.send_command(AppCommand::TogglePlayPause);
+                        }
+                        ui.spacer();
+                        if ui.button("Disconnect").clicked() {
+                            app.send_command(AppCommand::DisconnectCast);
+                        }
+                    });
+                });
+            }
+
+            ui.space(8.0);
+            let devices = app.cast_state.devices.clone();
+            let active_id = app.cast_state.active_device.as_ref().map(|d| d.id.clone());
+
+            ScrollArea::new()
+                .id("cast_devices_scroll")
+                .height(220.0)
+                .show(ui, |ui| {
+                    if devices.is_empty() && !app.cast_state.scanning {
+                        ui.caption(
+                            "No speakers found yet. Ensure your PC and speakers are on the same Wi-Fi and click Scan Wi-Fi.",
+                        );
+                    }
+                    for dev in &devices {
+                        let is_active = active_id.as_deref() == Some(dev.id.as_str());
+                        if is_active {
+                            continue;
+                        }
+                        ui.card(|ui| {
+                            ui.horizontal(|ui| {
+                                ui.strong(&dev.name);
+                                ui.spacer();
+                                ui.caption(dev.protocol.label());
+                            });
+                            ui.horizontal(|ui| {
+                                let sub = dev
+                                    .model
+                                    .as_deref()
+                                    .map(|m| format!("{m} · {}", dev.host))
+                                    .unwrap_or_else(|| dev.host.clone());
+                                ui.caption(&sub);
+                                ui.spacer();
+                                if ui.prominent_button("Cast Here").clicked() {
+                                    app.send_command(AppCommand::ConnectCastDevice(dev.id.clone()));
+                                }
+                            });
+                        });
+                        ui.space(6.0);
+                    }
+                });
+        });
+}

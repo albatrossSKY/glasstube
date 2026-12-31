@@ -16,6 +16,7 @@ members = [
     "crates/gt-local",
     "crates/gt-platform",
     "crates/gt-integrations",
+    "crates/gt-cast",
     "crates/gt-visualizer",
     "crates/gt-ui",
     "crates/gt-app",
@@ -23,7 +24,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.92"
 license = "MIT OR Apache-2.0"
@@ -47,6 +48,7 @@ gt-video = { path = "crates/gt-video" }
 gt-local = { path = "crates/gt-local" }
 gt-platform = { path = "crates/gt-platform" }
 gt-integrations = { path = "crates/gt-integrations" }
+gt-cast = { path = "crates/gt-cast" }
 gt-visualizer = { path = "crates/gt-visualizer" }
 gt-ui = { path = "crates/gt-ui" }
 

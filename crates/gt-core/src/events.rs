@@ -1,8 +1,8 @@
 use crate::{
     AccountProfile, ActiveAlarmState, ArtworkPayload, AudioQuality, AudioTelemetry, AuthStatus,
-    DetailPage, DislikeStats, FeedPage, ImportPreviewState, IntegrationConfig, IntegrationStatus,
-    JamRoomState, LibraryTab, LikeRating, LocalTrack, LyricsDocument, MediaItem, MediaMode,
-    OfflineCacheEntry, OfflineCacheStats, PlaybackSnapshot, PlaylistPrivacy, QueueState,
+    CastState, DetailPage, DislikeStats, FeedPage, ImportPreviewState, IntegrationConfig,
+    IntegrationStatus, JamRoomState, LibraryTab, LikeRating, LocalTrack, LyricsDocument, MediaItem,
+    MediaMode, OfflineCacheEntry, OfflineCacheStats, PlaybackSnapshot, PlaylistPrivacy, QueueState,
     RecapPeriod, RecapReport, SearchFilter, SearchPage, Shelf, SmartPlaylist, SmartPlaylistRule,
     SoundLabState, SponsorSegment, TrackAnalysis, TrackChapter, TrackComment, TrackOverride,
     UpdateInfo, VideoFramePayload, VideoVariant, WakeAlarm,
@@ -282,6 +282,12 @@ pub enum AppCommand {
     DismissAlarm {
         stop_playback: bool,
     },
+
+    // --- Milestone 19: Cast to Speakers & TVs (Chromecast, DLNA/UPnP, AirPlay) ---
+    DiscoverCastDevices,
+    ConnectCastDevice(String),
+    DisconnectCast,
+    CastSetVolume(f32),
 }
 
 /// Live runtime status of the LAN Phone Web Remote & OBS Streamer Overlay HTTP/WS server.
@@ -474,4 +480,7 @@ pub enum AppEvent {
     // --- Milestone 18 Events ---
     AlarmsLoaded(Vec<WakeAlarm>),
     ActiveAlarmUpdated(Option<ActiveAlarmState>),
+
+    // --- Milestone 19 Events ---
+    CastStateUpdated(CastState),
 }

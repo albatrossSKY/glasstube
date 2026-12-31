@@ -325,3 +325,51 @@ pub struct ActiveAlarmState {
     pub fade_progress: f32,
     pub snoozed_until_label: Option<String>,
 }
+
+/// Supported network casting protocols for speakers and TVs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CastProtocol {
+    Chromecast,
+    Dlna,
+    AirPlay,
+}
+
+impl CastProtocol {
+    pub fn label(self) -> &'static str {
+        match self {
+            CastProtocol::Chromecast => "Chromecast",
+            CastProtocol::Dlna => "DLNA / UPnP",
+            CastProtocol::AirPlay => "AirPlay",
+        }
+    }
+}
+
+/// A speaker, AVR, or TV discovered on the local Wi-Fi network.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CastDevice {
+    pub id: String,
+    pub name: String,
+    pub model: Option<String>,
+    pub protocol: CastProtocol,
+    pub host: String,
+    pub port: u16,
+    /// Protocol-specific endpoint (e.g., UPnP `AVTransport` SOAP control URL).
+    pub control_url: Option<String>,
+    /// Optional UPnP `RenderingControl` SOAP URL for volume/mute.
+    pub rendering_control_url: Option<String>,
+}
+
+/// Live casting discovery and controller state pushed from `gt-cast` to the desktop UI.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CastState {
+    pub scanning: bool,
+    pub devices: Vec<CastDevice>,
+    pub active_device: Option<CastDevice>,
+    pub is_playing: bool,
+    pub position_ms: u64,
+    pub duration_ms: u64,
+    pub volume: f32,
+    pub muted: bool,
+    pub status_note: Option<String>,
+}

@@ -2,6 +2,34 @@
 
 All notable changes to **GlassTube** are documented in this file.
 
+## [0.3.0] — 2026-12-31
+
+### Added
+- **Cast to Speakers & TVs (`gt-cast`)**:
+  - Pure-Rust local LAN HTTP audio stream proxy with random capability tokens and full `206 Partial Content` byte-range seeking for both remote YouTube Music streams and local Hi-Res FLAC/MP3 files.
+  - Concurrent pure-Rust **mDNS** (`_googlecast._tcp`, `_raop._tcp`, `_airplay._tcp`) and **SSDP / UPnP** (`MediaRenderer:1`, `AVTransport:1`) network discovery.
+  - **Chromecast (CastV2)** TLS + protobuf wire controller (Default Media Receiver launch, heartbeat, `LOAD`, `PLAY`/`PAUSE`/`SEEK`/`STOP`/`SET_VOLUME`, artwork metadata).
+  - **DLNA / UPnP MediaRenderer** SOAP 1.1 controller (`SetAVTransportURI` with DIDL-Lite metadata, `Play`/`Pause`/`Stop`/`Seek`, `GetPositionInfo`, `SetVolume`/`SetMute`).
+  - **AirPlay 1 (RAOP)** RTSP session controller + `symphonia` 44.1 kHz L16 stereo UDP RTP audio streamer.
+  - Floating Liquid Glass **Cast to Speakers & TVs** Player Bar popover controller with live speaker volume and seamless desktop-as-controller handoff.
+- **Wake-Up Alarm (Partner to Sleep Timer)**:
+  - Persistent SQLite alarm schedules (`0007_alarms.sql`) supporting chosen YouTube Music playlists, search/station queries, or current queue.
+  - Smooth quadratic volume fade-in ramps (`15s–180s`), weekday repeat masks, one-shot auto-disable, **Snooze (9m)**, **Keep Playing**, and **Stop** controls (runs reliably even while minimized to System Tray).
+- **Playback Health Check & Actionable Diagnostics**:
+  - Live end-to-end YouTube stream resolver + HTTP Range (`64 KB`) + audio container magic-byte probe (`gt-resolver::health`).
+  - Actionable in-app Playback Error banner + Settings **Playback Health & Diagnostics** panel with one-click **Copy Diagnostics** (automatically redacts cookies, auth tokens, pairing PINs, LAN IPs, and signed stream URLs).
+  - Scheduled daily GitHub Actions workflow (`.github/workflows/playback-health.yml`) that opens/updates an alert issue if YouTube breaks stream resolution.
+- **Security Hardening, Licensing & Release Code Signing**:
+  - Hardened Phone LAN Web Remote: auto-generated CSPRNG 6-digit pairing PIN (never blank), strict `Origin` header validation blocking cross-site websites (`403 Forbidden`), removed wildcard CORS on `POST /api/cmd`, constant-time PIN comparison, per-IP brute-force lockout (5 wrong attempts -> 60s `429 Too Many Requests`), and a **Regenerate PIN** Settings button.
+  - Added verbatim `LICENSE-APACHE` at repository root alongside `LICENSE-MIT` to match the dual `MIT OR Apache-2.0` license.
+  - Wired Windows Authenticode (`signtool.exe`) and macOS Developer ID signing + Apple `notarytool` notarization (with ad-hoc macOS signature fallback) into `.github/workflows/release.yml`, documented in `docs/RELEASE_SIGNING.md`.
+
+### Changed
+- Split monolithic `crates/gt-app/src/main.rs` (~2,430 lines) into focused `main.rs`, `backend.rs`, `commands_browse.rs`, `commands_system.rs`, `companions.rs`, and `alarms.rs`.
+- Split monolithic `crates/gt-ui/src/shell.rs` (~2,470 lines) into focused `shell.rs`, `player_bar.rs`, `discovery_views.rs`, `library_views.rs`, and `settings_view.rs`.
+
+---
+
 ## [0.2.0] — 2026-12-31
 
 ### Added

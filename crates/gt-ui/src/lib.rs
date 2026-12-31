@@ -24,14 +24,14 @@ use std::sync::mpsc::{self, Receiver, Sender};
 
 use gt_config::AppConfig;
 use gt_core::{
-    AccentPreset, ActiveAlarmState, AppCommand, AppEvent, AudioTelemetry, AuthStatus, DetailPage,
-    DislikeStats, DynamicPalette, FeedPage, GlassThemePreset, GpuQualityMode, ImportPreviewState,
-    IntegrationStatus, JamRoomState, LibraryTab, LikeRating, LocalTrack, LyricsDocument, MediaItem,
-    MediaMode, NavSection, OfflineCacheEntry, OfflineCacheStats, PlaybackHealthReport,
-    PlaybackSnapshot, PlaybackStatus, PlaylistPrivacy, QueueState, RecapPeriod, RecapReport,
-    RemoteServerStatus, SearchFilter, SearchPage, Shelf, SmartPlaylist, SoundLabState,
-    SponsorSegment, ThemeMode, TrackAnalysis, TrackChapter, TrackComment, UpdateInfo, VideoVariant,
-    VisualizerMode, WakeAlarm,
+    AccentPreset, ActiveAlarmState, AppCommand, AppEvent, AudioTelemetry, AuthStatus, CastState,
+    DetailPage, DislikeStats, DynamicPalette, FeedPage, GlassThemePreset, GpuQualityMode,
+    ImportPreviewState, IntegrationStatus, JamRoomState, LibraryTab, LikeRating, LocalTrack,
+    LyricsDocument, MediaItem, MediaMode, NavSection, OfflineCacheEntry, OfflineCacheStats,
+    PlaybackHealthReport, PlaybackSnapshot, PlaybackStatus, PlaylistPrivacy, QueueState,
+    RecapPeriod, RecapReport, RemoteServerStatus, SearchFilter, SearchPage, Shelf, SmartPlaylist,
+    SoundLabState, SponsorSegment, ThemeMode, TrackAnalysis, TrackChapter, TrackComment,
+    UpdateInfo, VideoVariant, VisualizerMode, WakeAlarm,
 };
 use gt_platform::{
     CUSTOM_TITLE_BAR_HEIGHT, SystemTrayHandle, TrayAction, WindowChromeHandle, WindowNavEvent,
@@ -220,6 +220,10 @@ pub struct GlassTubeApp {
     pub alarm_draft: WakeAlarm,
     pub show_alarm_editor: bool,
 
+    // Milestone 19: Cast to Speakers & TVs (Chromecast, DLNA, AirPlay)
+    pub cast_state: CastState,
+    pub show_cast_popover: bool,
+
     detail_stack: Vec<DetailPage>,
     nav_back: Vec<NavSnapshot>,
     nav_forward: Vec<NavSnapshot>,
@@ -380,6 +384,8 @@ impl GlassTubeApp {
             active_alarm: None,
             alarm_draft: WakeAlarm::default(),
             show_alarm_editor: false,
+            cast_state: CastState::default(),
+            show_cast_popover: false,
             detail_stack: Vec::new(),
             nav_back: Vec::new(),
             nav_forward: Vec::new(),
@@ -1356,6 +1362,10 @@ impl GlassTubeApp {
                 }
                 AppEvent::ActiveAlarmUpdated(state) => {
                     self.active_alarm = state;
+                    ctx.request_relayout();
+                }
+                AppEvent::CastStateUpdated(state) => {
+                    self.cast_state = state;
                     ctx.request_relayout();
                 }
             }
