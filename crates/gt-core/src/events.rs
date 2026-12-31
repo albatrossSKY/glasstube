@@ -1,11 +1,11 @@
 use crate::{
     AccountProfile, ArtworkPayload, AudioQuality, AudioTelemetry, AuthStatus, DetailPage,
-    DislikeStats, FeedPage, IntegrationConfig, IntegrationStatus, JamRoomState, LibraryTab,
-    LikeRating, LocalTrack, LyricsDocument, MediaItem, MediaMode, OfflineCacheEntry,
+    DislikeStats, FeedPage, ImportPreviewState, IntegrationConfig, IntegrationStatus, JamRoomState,
+    LibraryTab, LikeRating, LocalTrack, LyricsDocument, MediaItem, MediaMode, OfflineCacheEntry,
     OfflineCacheStats, PlaybackSnapshot, PlaylistPrivacy, QueueState, RecapPeriod, RecapReport,
-    SearchFilter, SearchPage, SmartPlaylist, SmartPlaylistRule, SoundLabState, SponsorSegment,
-    TrackAnalysis, TrackChapter, TrackComment, TrackOverride, UpdateInfo, VideoFramePayload,
-    VideoVariant,
+    SearchFilter, SearchPage, Shelf, SmartPlaylist, SmartPlaylistRule, SoundLabState,
+    SponsorSegment, TrackAnalysis, TrackChapter, TrackComment, TrackOverride, UpdateInfo,
+    VideoFramePayload, VideoVariant,
 };
 
 /// Commands sent from the `rust-glass` UI thread to the background Tokio runtime.
@@ -211,6 +211,65 @@ pub enum AppCommand {
     // --- Milestone 8: Updates & Diagnostics ---
     /// Performs an opt-in check against GitHub Releases for a newer GlassTube build.
     CheckForUpdates,
+
+    // --- Milestone 11: A-B Loop, Auto-DJ Harmonic Sort & Per-Device AutoEq ---
+    /// Sets or clears A–B section loop markers (in ms) on the active track.
+    SetAbLoop {
+        start_ms: Option<u64>,
+        end_ms: Option<u64>,
+    },
+    /// Reorders upcoming queue tracks along a harmonically compatible Camelot + BPM path.
+    AutoDjSortQueue,
+    /// Toggles automatic per-device Sound Lab / AutoEq profile switching.
+    SetAutoSwitchDeviceEq(bool),
+
+    // --- Milestone 12: Playlist Importer & Artist Release Radar ---
+    /// Parses a Spotify URL, Apple Music URL, or plain-text/CSV tracklist and matches songs on YTM.
+    ImportPlaylistResolve {
+        input: String,
+    },
+    /// Commits selected imported matches to a new YouTube Music playlist (or loads into queue).
+    ImportPlaylistCommit {
+        title: String,
+        privacy: PlaylistPrivacy,
+        items: Vec<MediaItem>,
+        queue_only: bool,
+    },
+    /// Loads (or force-refreshes) the "New Releases from Your Artists" Release Radar shelf.
+    LoadReleaseRadar {
+        force_refresh: bool,
+    },
+
+    // --- Milestone 13: System Tray, Floating Mini-Player & Desktop Floating Lyrics ---
+    /// Opens or closes the always-on-top Floating Liquid Glass Mini-Player companion window.
+    ToggleMiniPlayer,
+    /// Opens or closes the transparent Desktop Floating Lyrics karaoke overlay window.
+    ToggleDesktopLyrics,
+    /// Toggles click-through lock mode on the Desktop Floating Lyrics overlay.
+    ToggleLyricsClickThrough,
+    /// Requests the main window to un-hide and focus (e.g. from System Tray or Mini-Player).
+    ShowMainWindow,
+    /// Cleanly terminates GlassTube even when `close_to_tray` is enabled.
+    QuitApp,
+
+    // --- Milestone 14: Phone LAN Web Remote & OBS Streamer Overlay ---
+    /// Enables, disables, or reconfigures the local LAN Phone Web Remote + OBS Overlay server.
+    SetRemoteServer {
+        enabled: bool,
+        port: u16,
+        pin: String,
+    },
+}
+
+/// Live runtime status of the LAN Phone Web Remote & OBS Streamer Overlay HTTP/WS server.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RemoteServerStatus {
+    pub running: bool,
+    pub remote_url: String,
+    pub obs_overlay_url: String,
+    pub api_url: String,
+    pub pin_required: bool,
+    pub error: Option<String>,
 }
 
 /// Events sent from the background Tokio runtime back to the `rust-glass` UI thread.
@@ -345,4 +404,25 @@ pub enum AppEvent {
 
     // --- Milestone 8 Events ---
     UpdateCheckFinished(UpdateInfo),
+
+    // --- Milestone 12 Events ---
+    ImportProgress {
+        matched: usize,
+        total: usize,
+        status: String,
+    },
+    ImportPreviewReady(ImportPreviewState),
+    ReleaseRadarLoaded(Option<Shelf>),
+
+    // --- Milestone 13 Events ---
+    ShowMainWindow,
+    ForceQuit,
+    CompanionStatusChanged {
+        mini_player_open: bool,
+        desktop_lyrics_open: bool,
+        lyrics_click_through: bool,
+    },
+
+    // --- Milestone 14 Events ---
+    RemoteServerUpdated(RemoteServerStatus),
 }

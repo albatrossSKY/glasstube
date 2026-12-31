@@ -81,18 +81,47 @@ fn show_bit_perfect_card(app: &mut GlassTubeApp, ui: &mut Ui) {
         } else {
             ui.caption(&format!("Status: {}", status.reason));
         }
+
+        ui.space(8.0);
+        ui.separator();
+        ui.space(8.0);
+        let dev_label = app
+            .selected_output_device
+            .as_deref()
+            .or(app.playback.output_device.as_deref())
+            .unwrap_or("System Default")
+            .to_string();
+        ui.horizontal(|ui| {
+            let mut auto_sw = app.config.auto_switch_device_eq;
+            if ui
+                .toggle(
+                    &mut auto_sw,
+                    "Auto-Switch Sound Lab & AutoEq Profile Per Audio Output Device",
+                )
+                .changed
+            {
+                app.config.auto_switch_device_eq = auto_sw;
+                app.mark_config_dirty();
+                app.send_command(AppCommand::SetAutoSwitchDeviceEq(auto_sw));
+            }
+            ui.spacer();
+            ui.caption(&format!("Profile: {dev_label}"));
+        });
     });
 }
 
 fn show_live_fx_card(app: &mut GlassTubeApp, ui: &mut Ui) {
     section(
         ui,
-        "Live Effects — Slowed + Reverb, Nightcore & Karaoke",
+        "Live Effects — Tempo, Pitch (WSOLA), Podcast Skip Silence & A–B Loop",
         |ui| {
             // Quick one-click effect presets
             ui.horizontal(|ui| {
                 if ui.button("Normal").clicked() {
                     app.sound_lab.speed = 1.0;
+                    app.sound_lab.pitch_semitones = 0.0;
+                    app.sound_lab.preserve_pitch = false;
+                    app.sound_lab.skip_silence = false;
                     app.sound_lab.reverb_mix = 0.0;
                     app.sound_lab.bass_boost_db = 0.0;
                     app.sound_lab.vocal_remover = 0.0;
@@ -100,12 +129,16 @@ fn show_live_fx_card(app: &mut GlassTubeApp, ui: &mut Ui) {
                 }
                 if ui.button("Slowed + Reverb").clicked() {
                     app.sound_lab.speed = 0.84;
+                    app.sound_lab.pitch_semitones = 0.0;
+                    app.sound_lab.preserve_pitch = false;
                     app.sound_lab.reverb_mix = 0.48;
                     app.sound_lab.reverb_room = 0.84;
                     app.push_sound_lab();
                 }
                 if ui.button("Sped Up / Nightcore").clicked() {
                     app.sound_lab.speed = 1.22;
+                    app.sound_lab.pitch_semitones = 0.0;
+                    app.sound_lab.preserve_pitch = false;
                     app.sound_lab.reverb_mix = 0.08;
                     app.push_sound_lab();
                 }
@@ -121,6 +154,37 @@ fn show_live_fx_card(app: &mut GlassTubeApp, ui: &mut Ui) {
                 }
             });
 
+            // Podcast / DJ quick tempo pills (automatically enable pitch preservation!)
+            ui.space(8.0);
+            ui.horizontal(|ui| {
+                ui.caption("Podcast / Mix Speed");
+                for spd in [0.85_f32, 1.0, 1.25, 1.5, 2.0] {
+                    let active = (app.sound_lab.speed - spd).abs() < 0.02;
+                    let label = format!("{spd:.2}×")
+                        .replace(".00×", "×")
+                        .replace(".50×", ".5×");
+                    let btn = if active {
+                        Button::new(&label).small().prominent()
+                    } else {
+                        Button::new(&label).small().clear()
+                    };
+                    if ui.add(btn).clicked() {
+                        app.sound_lab.speed = spd;
+                        if (spd - 1.0).abs() > 0.02 {
+                            app.sound_lab.preserve_pitch = true;
+                        }
+                        app.push_sound_lab();
+                    }
+                }
+                ui.spacer();
+                if ui
+                    .toggle(&mut app.sound_lab.preserve_pitch, "Preserve Pitch (WSOLA)")
+                    .changed
+                {
+                    app.push_sound_lab();
+                }
+            });
+
             ui.space(10.0);
             let mut changed = false;
 
@@ -128,6 +192,15 @@ fn show_live_fx_card(app: &mut GlassTubeApp, ui: &mut Ui) {
                 0 => {
                     ui.label(&format!("Playback Speed ({:.2}×)", app.sound_lab.speed));
                     changed |= ui.slider(&mut app.sound_lab.speed, 0.50..=2.00).changed;
+
+                    ui.space(6.0);
+                    ui.label(&format!(
+                        "Independent Pitch ({:+.1} semitones)",
+                        app.sound_lab.pitch_semitones
+                    ));
+                    changed |= ui
+                        .slider(&mut app.sound_lab.pitch_semitones, -6.0..=6.0)
+                        .changed;
 
                     ui.space(6.0);
                     ui.label(&format!(
@@ -169,6 +242,63 @@ fn show_live_fx_card(app: &mut GlassTubeApp, ui: &mut Ui) {
                     changed |= ui
                         .slider(&mut app.sound_lab.vocal_remover, 0.0..=1.0)
                         .changed;
+
+                    ui.space(6.0);
+                    changed |= ui
+                        .toggle(
+                            &mut app.sound_lab.skip_silence,
+                            &format!(
+                                "Skip Silence (Podcast · {:.0} dB)",
+                                app.sound_lab.skip_silence_threshold_db
+                            ),
+                        )
+                        .changed;
+                    if app.sound_lab.skip_silence {
+                        changed |= ui
+                            .slider(&mut app.sound_lab.skip_silence_threshold_db, -60.0..=-20.0)
+                            .changed;
+                    }
+                }
+            });
+
+            // A–B Section Loop Studio Controls
+            ui.space(10.0);
+            ui.separator();
+            ui.space(8.0);
+            let a_ms = app.playback.ab_loop_start_ms;
+            let b_ms = app.playback.ab_loop_end_ms;
+            let cur_ms = app.playback.position_ms;
+            let dur_ms = app.playback.duration_ms;
+            ui.horizontal(|ui| {
+                ui.strong("A–B Section Loop");
+                ui.space(8.0);
+                let fmt_opt = |opt: Option<u64>| match opt {
+                    Some(ms) => format!("{}:{:02}", (ms / 1000) / 60, (ms / 1000) % 60),
+                    None => "--:--".to_string(),
+                };
+                ui.caption(&format!("A: {}  →  B: {}", fmt_opt(a_ms), fmt_opt(b_ms)));
+                ui.spacer();
+                if ui.add(Button::new("Set A ([)").small().clear()).clicked() && dur_ms > 0 {
+                    let next_b = b_ms.filter(|&b| b > cur_ms + 250);
+                    app.send_command(AppCommand::SetAbLoop {
+                        start_ms: Some(cur_ms),
+                        end_ms: next_b,
+                    });
+                }
+                if ui.add(Button::new("Set B (])").small().clear()).clicked() && dur_ms > 0 {
+                    let start = a_ms.unwrap_or(0).min(cur_ms.saturating_sub(500));
+                    app.send_command(AppCommand::SetAbLoop {
+                        start_ms: Some(start),
+                        end_ms: Some(cur_ms.max(start + 500)),
+                    });
+                }
+                if (a_ms.is_some() || b_ms.is_some())
+                    && ui.add(Button::new("Clear").small().clear()).clicked()
+                {
+                    app.send_command(AppCommand::SetAbLoop {
+                        start_ms: None,
+                        end_ms: None,
+                    });
                 }
             });
 

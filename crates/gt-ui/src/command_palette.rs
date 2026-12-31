@@ -1,6 +1,7 @@
-use gt_core::{AppCommand, DeepLinkAction, NavSection, SearchFilter};
+use gt_core::{AppCommand, DeepLinkAction, GlassThemePreset, NavSection, SearchFilter};
 use gt_dsp::STUDIO_GRAPHIC_PRESETS;
 use gt_platform::parse_deep_link;
+use gt_visualizer::BUILTIN_PRESETS;
 use rust_glass::context::Order;
 use rust_glass::input::Key;
 use rust_glass::prelude::*;
@@ -17,6 +18,8 @@ enum PaletteAction {
     ToggleQueue,
     ToggleBitPerfect,
     ApplyEqPreset(String),
+    ApplyGlassTheme(GlassThemePreset),
+    OpenVisualizerPreset(String, bool),
     SelectOutputDevice(Option<String>),
     SearchYtm(String),
 }
@@ -195,6 +198,21 @@ fn build_palette_entries(app: &GlassTubeApp) -> Vec<PaletteEntry> {
             PaletteAction::ToggleImmersive,
         ),
         (
+            "Toggle Floating Mini-Player",
+            "Always-on-top compact Liquid Glass pill window",
+            PaletteAction::Command(Box::new(AppCommand::ToggleMiniPlayer)),
+        ),
+        (
+            "Toggle Desktop Floating Lyrics",
+            "Always-on-top synced karaoke subtitle overlay",
+            PaletteAction::Command(Box::new(AppCommand::ToggleDesktopLyrics)),
+        ),
+        (
+            "Toggle Floating Lyrics Click-Through",
+            "Lock or unlock mouse pass-through on floating lyrics",
+            PaletteAction::Command(Box::new(AppCommand::ToggleLyricsClickThrough)),
+        ),
+        (
             "Toggle Up Next Queue",
             "Open/close queue drawer (Q)",
             PaletteAction::ToggleQueue,
@@ -294,6 +312,44 @@ fn build_palette_entries(app: &GlassTubeApp) -> Vec<PaletteEntry> {
         }
     }
 
+    // 5b. Glass Studio Visual Theme Presets
+    for theme in GlassThemePreset::ALL {
+        if let Some(s) = fuzzy_score(q, theme.label(), "Theme Glass Studio Appearance") {
+            out.push(PaletteEntry {
+                category: "Theme",
+                title: format!("Glass Theme: {}", theme.label()),
+                subtitle: theme.description().to_string(),
+                score: s + 42,
+                action: PaletteAction::ApplyGlassTheme(theme),
+            });
+        }
+    }
+
+    // 5c. Generative Visualizer Studio Presets
+    if let Some(s) = fuzzy_score(q, "Full Screen Visualizer Cinema", "Visualizer F11") {
+        out.push(PaletteEntry {
+            category: "Visualizer",
+            title: "Full-Screen Visualizer Cinema Mode".to_string(),
+            subtitle: "Launch full-screen 60fps generative audio visuals (F11)".to_string(),
+            score: s + 55,
+            action: PaletteAction::OpenVisualizerPreset(
+                app.config.last_visualizer_preset.clone(),
+                true,
+            ),
+        });
+    }
+    for preset in BUILTIN_PRESETS {
+        if let Some(s) = fuzzy_score(q, preset.name, "Visualizer Shader Preset") {
+            out.push(PaletteEntry {
+                category: "Visualizer",
+                title: format!("Visualizer: {}", preset.name),
+                subtitle: preset.subtitle.to_string(),
+                score: s + 44,
+                action: PaletteAction::OpenVisualizerPreset(preset.id.to_string(), false),
+            });
+        }
+    }
+
     // 6. Local Hi-Res Tracks (up to 8 matches)
     let mut local_added = 0usize;
     for track in &app.local_tracks {
@@ -379,6 +435,21 @@ fn execute_action(app: &mut GlassTubeApp, action: PaletteAction) {
                 app.sound_lab.active_eq_preset = Some(p.name.to_string());
                 app.sound_lab.graphic_10_gains = p.gains;
                 app.send_command(AppCommand::UpdateSoundLab(app.sound_lab.clone()));
+            }
+        }
+        PaletteAction::ApplyGlassTheme(preset) => {
+            app.set_glass_theme(preset);
+        }
+        PaletteAction::OpenVisualizerPreset(preset_id, fullscreen) => {
+            app.show_immersive = false;
+            app.config.last_visualizer_preset = preset_id.clone();
+            app.mark_config_dirty();
+            app.visualizer_studio
+                .ensure_engine(&preset_id)
+                .select_preset_by_id(&preset_id);
+            app.navigate_to(NavSection::Visualizer);
+            if fullscreen {
+                app.set_visualizer_fullscreen(true);
             }
         }
         PaletteAction::SelectOutputDevice(dev) => {

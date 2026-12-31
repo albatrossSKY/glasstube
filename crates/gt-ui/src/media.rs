@@ -1,5 +1,6 @@
 use gt_core::{
-    AppCommand, LikeRating, ListDensity, MediaItem, MediaKind, MoodChip, Shelf, ShelfLayout,
+    AppCommand, LikeRating, ListDensity, MediaItem, MediaKind, MoodChip, PlaybackStatus, Shelf,
+    ShelfLayout,
 };
 use rust_glass::context::Cursor;
 use rust_glass::prelude::*;
@@ -193,22 +194,53 @@ fn show_media_card_body(app: &mut GlassTubeApp, ui: &mut Ui, item: &MediaItem, a
         false,
     );
 
-    if art_resp.hovered {
-        ui.ctx.cursor = Cursor::Pointer;
+    let is_active = app
+        .active_track
+        .as_ref()
+        .is_some_and(|t| t.video_id.is_some() && t.video_id == item.video_id);
+    let is_playing = app.playback.status == PlaybackStatus::Playing;
+
+    if art_resp.hovered || is_active {
+        if art_resp.hovered {
+            ui.ctx.cursor = Cursor::Pointer;
+        }
+        let accent = ui.ctx.theme.accent;
         let badge_r = Rect::from_center_size(art_resp.rect.center(), vec2(40.0, 40.0));
-        let mut p = ui.painter();
-        p.fill(art_resp.rect, 16.0, Color::black(0.24));
-        p.fill(badge_r, Corner::Capsule, Color::black(0.58));
-        p.icon(
-            badge_r.center(),
-            17.0,
-            if item.kind.is_playable() {
-                Icon::Play
-            } else {
-                Icon::ChevronRight
-            },
-            Color::WHITE,
-        );
+        {
+            let mut p = ui.painter();
+            p.fill(art_resp.rect, 16.0, Color::black(0.24));
+            p.fill(
+                badge_r,
+                Corner::Capsule,
+                if is_active {
+                    accent.alpha(0.90)
+                } else {
+                    Color::black(0.58)
+                },
+            );
+            if !is_active {
+                p.icon(
+                    badge_r.center(),
+                    17.0,
+                    if item.kind.is_playable() {
+                        Icon::Play
+                    } else {
+                        Icon::ChevronRight
+                    },
+                    Color::WHITE,
+                );
+            }
+        }
+        if is_active {
+            paint_live_eq_bars(
+                ui,
+                badge_r.shrink(11.0),
+                is_playing,
+                app.viz_phase,
+                &app.viz_smoothed,
+                Color::WHITE,
+            );
+        }
     }
 
     ui.space(6.0);
@@ -220,8 +252,10 @@ fn show_media_card_body(app: &mut GlassTubeApp, ui: &mut Ui, item: &MediaItem, a
     let title_layout = ui.layout_text(&item.title, &title_style);
     let title_resp =
         ui.allocate_response(vec2(art_dim, title_layout.size.y.max(18.0)), Sense::Click);
-    let title_color = if title_resp.hovered || art_resp.hovered {
-        ui.ctx.cursor = Cursor::Pointer;
+    let title_color = if title_resp.hovered || art_resp.hovered || is_active {
+        if title_resp.hovered || art_resp.hovered {
+            ui.ctx.cursor = Cursor::Pointer;
+        }
         ui.ctx.theme.accent
     } else {
         ui.surface.text_color()
@@ -229,6 +263,14 @@ fn show_media_card_body(app: &mut GlassTubeApp, ui: &mut Ui, item: &MediaItem, a
     ui.painter()
         .text(title_resp.rect.min, &title_layout, title_color);
     show_full_text_tooltip(ui, &title_resp, &item.title);
+
+    // Right-click opens Liquid Glass context menu anywhere on the cover card
+    if ui.ctx.input.secondary_clicked
+        && let Some(pos) = ui.ctx.input.pointer
+        && (art_resp.rect.contains(pos) || title_resp.rect.contains(pos))
+    {
+        app.open_context_menu(item.clone(), pos, None);
+    }
 
     if art_resp.clicked() || title_resp.clicked() {
         app.activate_item(item);
@@ -446,27 +488,37 @@ fn show_track_tile(
         paint_art_placeholder(ui, art_rect, art_radius);
     }
 
-    // Subtle circular Play / Now Playing badge over cover art on hover or active playback
+    // Subtle circular Play or live animated 3-bar EQ indicator over cover art on hover / active playback
+    let is_playing = app.playback.status == PlaybackStatus::Playing;
     if tile_hovered || is_active {
-        let badge_dim = (art_dim * 0.52).clamp(22.0, 30.0);
+        let badge_dim = (art_dim * 0.56).clamp(24.0, 32.0);
         let badge_r = Rect::from_center_size(art_rect.center(), vec2(badge_dim, badge_dim));
-        let mut p = ui.painter();
-        p.fill(art_rect, art_radius, Color::black(0.28));
-        p.fill(
-            badge_r,
-            Corner::Capsule,
-            if is_active {
-                accent.alpha(0.88)
-            } else {
-                Color::black(0.62)
-            },
-        );
-        p.icon(
-            badge_r.center(),
-            badge_dim * 0.52,
-            if is_active { Icon::Volume } else { Icon::Play },
-            Color::WHITE,
-        );
+        {
+            let mut p = ui.painter();
+            p.fill(art_rect, art_radius, Color::black(0.30));
+            p.fill(
+                badge_r,
+                Corner::Capsule,
+                if is_active {
+                    accent.alpha(0.90)
+                } else {
+                    Color::black(0.62)
+                },
+            );
+            if !is_active {
+                p.icon(badge_r.center(), badge_dim * 0.50, Icon::Play, Color::WHITE);
+            }
+        }
+        if is_active {
+            paint_live_eq_bars(
+                ui,
+                badge_r.shrink(badge_dim * 0.26),
+                is_playing,
+                app.viz_phase,
+                &app.viz_smoothed,
+                Color::WHITE,
+            );
+        }
     }
 
     // Optional right-aligned duration text (shown on detail/list rows when room permits)
@@ -648,6 +700,14 @@ fn show_track_tile(
         });
     }
 
+    // Right-click opens Liquid Glass context menu anywhere on the track tile
+    if ui.ctx.input.secondary_clicked
+        && let Some(pos) = pointer
+        && r.contains(pos)
+    {
+        app.open_context_menu(item.clone(), pos, None);
+    }
+
     // Route clicks: Artist link -> Album link -> Play / Activate Track
     if tile_resp.clicked() && !ptr_in_actions {
         if artist_hovered {
@@ -657,6 +717,43 @@ fn show_track_tile(
         } else {
             app.activate_item(item);
         }
+    }
+}
+
+/// Paints a crisp animated 3-bar equalizer indicator driven by real-time audio spectrum bands
+/// and phase motion when playing (settling cleanly to low calm bars when paused).
+pub fn paint_live_eq_bars(
+    ui: &mut Ui,
+    bounds: Rect,
+    is_playing: bool,
+    phase: f32,
+    bands: &[f32; 32],
+    color: Color,
+) {
+    let w = bounds.width().max(9.0);
+    let h = bounds.height().max(8.0);
+    let gap = (w * 0.16).clamp(1.5, 3.0);
+    let bar_w = ((w - gap * 2.0) / 3.0).max(2.0);
+
+    let levels = if is_playing {
+        let bass = (bands[1] + bands[2] + bands[3]) / 3.0;
+        let mid = (bands[8] + bands[10] + bands[12]) / 3.0;
+        let high = (bands[18] + bands[21] + bands[24]) / 3.0;
+        [
+            (0.24 + bass * 0.72 + (phase * 3.1).sin().abs() * 0.32).clamp(0.20, 1.0),
+            (0.28 + mid * 0.76 + (phase * 4.3 + 1.4).sin().abs() * 0.36).clamp(0.24, 1.0),
+            (0.22 + high * 0.78 + (phase * 3.7 + 2.7).sin().abs() * 0.30).clamp(0.18, 1.0),
+        ]
+    } else {
+        [0.26, 0.42, 0.30]
+    };
+
+    let mut p = ui.painter();
+    for (i, lvl) in levels.iter().enumerate() {
+        let bh = (h * lvl).max(2.5);
+        let x = bounds.min.x + i as f32 * (bar_w + gap);
+        let bar_rect = rect(x, bounds.max.y - bh, bar_w, bh);
+        p.fill(bar_rect, Corner::Capsule, color);
     }
 }
 

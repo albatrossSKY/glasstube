@@ -6,8 +6,9 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, Datelike, Duration, NaiveDate, Timelike, Utc};
 use gt_core::{
     AccountProfile, AudioCodec, LocalTrack, MediaItem, MediaKind, OfflineCacheEntry,
-    PendingScrobble, RecapPeriod, RecapReport, SmartPlaylist, SmartPlaylistRule, TopArtistStat,
-    TopTrackStat, TrackOverride, default_smart_playlists,
+    PendingScrobble, RecapPeriod, RecapReport, Shelf, SmartPlaylist, SmartPlaylistRule,
+    SoundLabState, TopArtistStat, TopTrackStat, TrackAnalysis, TrackOverride,
+    default_smart_playlists,
 };
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{Row, SqlitePool};
@@ -949,6 +950,233 @@ fn str_to_codec(s: &str) -> AudioCodec {
     }
 }
 
+impl Database {
+    /// Saves the active `SoundLabState` (EQ, AutoEq, bass, crossfeed, reverb, speed/pitch, silence skip)
+    /// keyed by audio output device name (or `"System Default"`).
+    pub async fn save_device_sound_profile(
+        &self,
+        device_name: &str,
+        state: &SoundLabState,
+    ) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        let json = serde_json::to_string(state)?;
+        sqlx::query(
+            "INSERT INTO device_sound_profiles (device_name, profile_json, updated_at)
+             VALUES (?, ?, ?)
+             ON CONFLICT(device_name) DO UPDATE SET
+               profile_json = excluded.profile_json,
+               updated_at = excluded.updated_at",
+        )
+        .bind(device_name)
+        .bind(json)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Loads a previously saved per-device `SoundLabState` profile, if present.
+    pub async fn load_device_sound_profile(
+        &self,
+        device_name: &str,
+    ) -> Result<Option<SoundLabState>> {
+        let row =
+            sqlx::query("SELECT profile_json FROM device_sound_profiles WHERE device_name = ?")
+                .bind(device_name)
+                .fetch_optional(&self.pool)
+                .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let raw: String = row.get(0);
+        let mut state: SoundLabState = serde_json::from_str(&raw)?;
+        state.sanitize();
+        Ok(Some(state))
+    }
+
+    /// Persists exact resume position for long-form podcasts or DJ mixes.
+    pub async fn save_resume_position(
+        &self,
+        video_id: &str,
+        position_ms: u64,
+        duration_ms: u64,
+    ) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        sqlx::query(
+            "INSERT INTO resume_positions (video_id, position_ms, duration_ms, updated_at)
+             VALUES (?, ?, ?, ?)
+             ON CONFLICT(video_id) DO UPDATE SET
+               position_ms = excluded.position_ms,
+               duration_ms = excluded.duration_ms,
+               updated_at = excluded.updated_at",
+        )
+        .bind(video_id)
+        .bind(position_ms as i64)
+        .bind(duration_ms as i64)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Returns `(position_ms, duration_ms)` if a saved resume marker exists for `video_id`.
+    pub async fn load_resume_position(&self, video_id: &str) -> Result<Option<(u64, u64)>> {
+        let row =
+            sqlx::query("SELECT position_ms, duration_ms FROM resume_positions WHERE video_id = ?")
+                .bind(video_id)
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(row.map(|r| {
+            (
+                r.get::<i64, _>(0).max(0) as u64,
+                r.get::<i64, _>(1).max(0) as u64,
+            )
+        }))
+    }
+
+    /// Clears a saved resume marker once the episode/mix finishes.
+    pub async fn clear_resume_position(&self, video_id: &str) -> Result<()> {
+        sqlx::query("DELETE FROM resume_positions WHERE video_id = ?")
+            .bind(video_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Caches computed BPM & Camelot musical key analysis for instant Auto-DJ Harmonic Queue Sort.
+    pub async fn save_track_analysis(
+        &self,
+        video_id: &str,
+        analysis: &TrackAnalysis,
+    ) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        sqlx::query(
+            "INSERT INTO track_analyses (video_id, bpm, camelot_key, musical_key, energy, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?)
+             ON CONFLICT(video_id) DO UPDATE SET
+               bpm = excluded.bpm,
+               camelot_key = excluded.camelot_key,
+               musical_key = excluded.musical_key,
+               energy = excluded.energy,
+               updated_at = excluded.updated_at",
+        )
+        .bind(video_id)
+        .bind(analysis.bpm.map(f64::from))
+        .bind(&analysis.camelot_key)
+        .bind(&analysis.musical_key)
+        .bind(f64::from(analysis.energy))
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Loads cached musical analyses for a set of track IDs.
+    pub async fn load_track_analyses(
+        &self,
+        video_ids: &[String],
+    ) -> Result<HashMap<String, TrackAnalysis>> {
+        let mut out = HashMap::new();
+        for vid in video_ids {
+            let row = sqlx::query(
+                "SELECT bpm, camelot_key, musical_key, energy FROM track_analyses WHERE video_id = ?",
+            )
+            .bind(vid)
+            .fetch_optional(&self.pool)
+            .await?;
+            if let Some(r) = row {
+                let bpm: Option<f64> = r.get(0);
+                let camelot_key: Option<String> = r.get(1);
+                let musical_key: Option<String> = r.get(2);
+                let energy: f64 = r.get(3);
+                out.insert(
+                    vid.clone(),
+                    TrackAnalysis {
+                        bpm: bpm.map(|v| v as f32),
+                        camelot_key,
+                        musical_key,
+                        energy: energy as f32,
+                    },
+                );
+            }
+        }
+        Ok(out)
+    }
+
+    /// Saves the computed Artist Release Radar shelf in SQLite with the current Unix epoch timestamp.
+    pub async fn save_release_radar(&self, shelf: &Shelf) -> Result<()> {
+        let now_epoch = Utc::now().timestamp();
+        let json = serde_json::to_string(shelf)?;
+        sqlx::query(
+            "INSERT INTO release_radar_cache (id, payload_json, fetched_at_epoch)
+             VALUES (1, ?, ?)
+             ON CONFLICT(id) DO UPDATE SET
+               payload_json = excluded.payload_json,
+               fetched_at_epoch = excluded.fetched_at_epoch",
+        )
+        .bind(json)
+        .bind(now_epoch)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Returns the cached Release Radar shelf if present and fresher than `max_age_secs`.
+    pub async fn load_release_radar(&self, max_age_secs: i64) -> Result<Option<Shelf>> {
+        let row = sqlx::query(
+            "SELECT payload_json, fetched_at_epoch FROM release_radar_cache WHERE id = 1",
+        )
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let fetched_at: i64 = row.get(1);
+        let age = Utc::now().timestamp().saturating_sub(fetched_at);
+        if age > max_age_secs {
+            return Ok(None);
+        }
+        let raw: String = row.get(0);
+        let shelf: Shelf = serde_json::from_str(&raw)?;
+        Ok(Some(shelf))
+    }
+
+    /// Returns the user's most-listened artist names from local `listening_history` (deduplicated).
+    pub async fn top_listened_artists(&self, limit: usize) -> Result<Vec<String>> {
+        let rows = sqlx::query(
+            "SELECT artist, COUNT(*) AS plays
+             FROM listening_history
+             WHERE artist IS NOT NULL AND TRIM(artist) != ''
+             GROUP BY artist
+             ORDER BY plays DESC
+             LIMIT ?",
+        )
+        .bind((limit * 3) as i64)
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for r in rows {
+            let raw: String = r.get(0);
+            let primary = raw
+                .split(['•', '·', ','])
+                .map(str::trim)
+                .find(|s| !s.is_empty() && !s.eq_ignore_ascii_case("song"))
+                .unwrap_or("")
+                .to_string();
+            let key = primary.to_ascii_lowercase();
+            if !key.is_empty() && seen.insert(key) {
+                out.push(primary);
+                if out.len() >= limit {
+                    break;
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1067,5 +1295,104 @@ mod tests {
         assert_eq!(pending.len(), 1);
         db.delete_scrobble(pending[0].id).await.expect("delete");
         assert_eq!(db.pending_scrobble_count().await.expect("count 0"), 0);
+    }
+
+    #[tokio::test]
+    async fn milestone11_device_profiles_resume_and_analyses_roundtrip() {
+        let db = Database::open_in_memory().await.expect("open memory db");
+
+        let profile = SoundLabState {
+            eq_enabled: true,
+            bass_boost_db: 4.5,
+            pitch_semitones: -2.0,
+            preserve_pitch: true,
+            skip_silence: true,
+            active_eq_preset: Some("Sony WH-1000XM5".into()),
+            ..Default::default()
+        };
+
+        db.save_device_sound_profile("Headphones (Sony WH-1000XM5)", &profile)
+            .await
+            .expect("save device profile");
+        let loaded = db
+            .load_device_sound_profile("Headphones (Sony WH-1000XM5)")
+            .await
+            .expect("load device profile")
+            .expect("profile present");
+        assert!(loaded.eq_enabled);
+        assert_eq!(loaded.active_eq_preset.as_deref(), Some("Sony WH-1000XM5"));
+        assert!((loaded.pitch_semitones + 2.0).abs() < 1e-4);
+        assert!(loaded.preserve_pitch);
+        assert!(loaded.skip_silence);
+
+        db.save_resume_position("mix_01", 1_425_000, 3_600_000)
+            .await
+            .expect("save resume");
+        assert_eq!(
+            db.load_resume_position("mix_01")
+                .await
+                .expect("load resume"),
+            Some((1_425_000, 3_600_000))
+        );
+        db.clear_resume_position("mix_01").await.expect("clear");
+        assert_eq!(
+            db.load_resume_position("mix_01").await.expect("cleared"),
+            None
+        );
+
+        let analysis = TrackAnalysis {
+            bpm: Some(126.0),
+            camelot_key: Some("8A".into()),
+            musical_key: Some("A Minor".into()),
+            energy: 0.72,
+        };
+        db.save_track_analysis("track_dj_1", &analysis)
+            .await
+            .expect("save analysis");
+        let map = db
+            .load_track_analyses(&["track_dj_1".to_string(), "missing".to_string()])
+            .await
+            .expect("load analyses");
+        assert_eq!(map.len(), 1);
+        assert_eq!(map["track_dj_1"].camelot_key.as_deref(), Some("8A"));
+
+        // Milestone 12: Release Radar cache & top listened artists
+        let radar_shelf = Shelf {
+            title: "New Releases from Your Artists".into(),
+            strapline: Some("RELEASE RADAR".into()),
+            layout: gt_core::ShelfLayout::Carousel,
+            items: vec![MediaItem {
+                kind: MediaKind::Album,
+                title: "Echoes of Glass".into(),
+                subtitle: "Nujabes • Album • 2026".into(),
+                browse_id: Some("MPREb_echoes".into()),
+                ..Default::default()
+            }],
+            more_browse_id: None,
+            more_browse_params: None,
+        };
+        db.save_release_radar(&radar_shelf)
+            .await
+            .expect("save radar");
+        let cached = db
+            .load_release_radar(21_600)
+            .await
+            .expect("load radar")
+            .expect("radar cached");
+        assert_eq!(cached.items.len(), 1);
+        assert_eq!(cached.items[0].title, "Echoes of Glass");
+
+        db.record_listen(
+            "v1",
+            "Song 1",
+            "Daft Punk • RAM",
+            None,
+            Some(200_000),
+            180_000,
+        )
+        .await
+        .expect("listen");
+        let artists = db.top_listened_artists(5).await.expect("top artists");
+        assert_eq!(artists, vec!["Daft Punk".to_string()]);
     }
 }

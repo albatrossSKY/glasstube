@@ -106,6 +106,14 @@ pub struct SoundLabState {
 
     /// Playback speed multiplier (`0.50` slowed .. `2.00` sped up / nightcore).
     pub speed: f32,
+    /// Independent pitch shift in semitones (`-6.0..=+6.0`, `0.0` = original pitch).
+    pub pitch_semitones: f32,
+    /// When `true`, tempo changes (`speed`) preserve original vocal/instrument pitch via WSOLA.
+    pub preserve_pitch: bool,
+    /// Real-time podcast/spoken-word silence compression/skipping.
+    pub skip_silence: bool,
+    /// RMS silence detection threshold in dBFS (`-60.0..=-20.0`, default `-38.0`).
+    pub skip_silence_threshold_db: f32,
     /// Stereo reverb wet mix (`0.0` dry .. `1.0` full wet).
     pub reverb_mix: f32,
     /// Reverb room decay (`0.1` tight .. `0.98` hall).
@@ -155,6 +163,10 @@ impl Default for SoundLabState {
             ],
             active_eq_preset: Some("Flat".into()),
             speed: 1.0,
+            pitch_semitones: 0.0,
+            preserve_pitch: false,
+            skip_silence: false,
+            skip_silence_threshold_db: -38.0,
             reverb_mix: 0.0,
             reverb_room: 0.76,
             bass_boost_db: 0.0,
@@ -180,6 +192,8 @@ impl SoundLabState {
             b.q = b.q.clamp(0.1, 18.0);
         }
         self.speed = self.speed.clamp(0.50, 2.00);
+        self.pitch_semitones = self.pitch_semitones.clamp(-6.0, 6.0);
+        self.skip_silence_threshold_db = self.skip_silence_threshold_db.clamp(-60.0, -20.0);
         self.reverb_mix = self.reverb_mix.clamp(0.0, 1.0);
         self.reverb_room = self.reverb_room.clamp(0.10, 0.98);
         self.bass_boost_db = self.bass_boost_db.clamp(0.0, 12.0);
@@ -192,6 +206,8 @@ impl SoundLabState {
     pub fn has_active_dsp(&self) -> bool {
         self.eq_enabled
             || (self.speed - 1.0).abs() > 0.005
+            || self.pitch_semitones.abs() > 0.05
+            || self.skip_silence
             || self.reverb_mix > 0.005
             || self.bass_boost_db > 0.05
             || self.crossfeed > 0.005

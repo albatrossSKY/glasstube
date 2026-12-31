@@ -5,12 +5,12 @@ use std::time::{Duration, Instant};
 
 use gt_audio::{AudioEngine, EngineCommand, EngineEvent};
 use gt_core::{
-    AppEvent, AudioQuality, AuthSession, MediaItem, MediaMode, PlaybackSnapshot, PlaybackStatus,
-    QueueItem, QueueState, RepeatMode, SoundLabState, SponsorSegment, TrackOverride,
-    VideoFramePayload, VideoVariant,
+    AppEvent, AudioQuality, AudioTelemetry, AuthSession, LyricsDocument, MediaItem, MediaMode,
+    PlaybackSnapshot, PlaybackStatus, QueueItem, QueueState, RepeatMode, SoundLabState,
+    SponsorSegment, TrackOverride, VideoFramePayload, VideoVariant,
 };
 use gt_db::Database;
-use gt_dsp::parse_apo_profile;
+use gt_dsp::{parse_apo_profile, sort_harmonic_indices};
 use gt_innertube::InnerTubeClient;
 use gt_local::{
     OfflineCacheManager, cache_entry_to_resolved_stream, find_local_lossless_match,
@@ -39,6 +39,16 @@ pub enum EnrichmentUpdate {
         variants: Vec<VideoVariant>,
     },
     VideoFrame(VideoFramePayload),
+    DeviceProfileLoaded {
+        device_name: String,
+        state: SoundLabState,
+    },
+    AutoDjOrderReady {
+        anchor_queue_id: Option<u64>,
+        ordered_queue_ids: Vec<u64>,
+        analyzed_count: usize,
+    },
+    LyricsLoaded(LyricsDocument),
 }
 
 /// Coordinates the playback queue, stream resolution, gapless preloading,
@@ -49,10 +59,15 @@ pub struct PlaybackController {
     pub quality: AudioQuality,
     pub active_device: Option<String>,
     pub last_snapshot: PlaybackSnapshot,
+    pub last_telemetry: AudioTelemetry,
+    pub current_lyrics: Option<LyricsDocument>,
+    pub volume: f32,
     pub sponsorblock_enabled: bool,
     pub hybrid_flac_matching: bool,
     pub predictive_precache: bool,
+    pub auto_switch_device_eq: bool,
     pub sound_lab: SoundLabState,
+    last_resume_save: Instant,
     media_mode: MediaMode,
     preferred_video_height: Option<u32>,
     ffmpeg_available: bool,
@@ -131,10 +146,15 @@ impl PlaybackController {
             quality: initial_quality,
             active_device: None,
             last_snapshot: PlaybackSnapshot::default(),
+            last_telemetry: AudioTelemetry::default(),
+            current_lyrics: None,
+            volume: initial_volume.clamp(0.0, 1.0),
             sponsorblock_enabled,
             hybrid_flac_matching,
             predictive_precache,
+            auto_switch_device_eq: true,
             sound_lab: initial_sound_lab,
+            last_resume_save: Instant::now(),
             media_mode: MediaMode::Audio,
             preferred_video_height: Some(720),
             ffmpeg_available,
@@ -192,8 +212,9 @@ impl PlaybackController {
         self.quality = quality;
     }
 
-    pub fn set_volume(&self, volume: f32) {
-        self.engine.send(EngineCommand::SetVolume(volume));
+    pub fn set_volume(&mut self, volume: f32) {
+        self.volume = volume.clamp(0.0, 1.0);
+        self.engine.send(EngineCommand::SetVolume(self.volume));
     }
 
     pub fn toggle_mute(&mut self) {
@@ -543,7 +564,73 @@ impl PlaybackController {
     pub fn update_sound_lab(&mut self, mut state: SoundLabState) {
         state.sanitize();
         self.sound_lab = state.clone();
-        self.engine.send(EngineCommand::UpdateSoundLab(state));
+        self.engine
+            .send(EngineCommand::UpdateSoundLab(state.clone()));
+
+        if self.auto_switch_device_eq
+            && let Some(db) = self.db.clone()
+        {
+            let dev_key = self
+                .active_device
+                .clone()
+                .unwrap_or_else(|| "System Default".to_string());
+            tokio::spawn(async move {
+                let _ = db.save_device_sound_profile(&dev_key, &state).await;
+            });
+        }
+    }
+
+    pub fn set_ab_loop(&mut self, start_ms: Option<u64>, end_ms: Option<u64>) {
+        self.engine
+            .send(EngineCommand::SetAbLoop { start_ms, end_ms });
+    }
+
+    /// Reorders all upcoming tracks after `current_index` into a smooth Camelot Key + BPM DJ path.
+    pub fn auto_dj_sort_queue(&self) {
+        let Some(db) = self.db.clone() else {
+            self.emit(AppEvent::Toast {
+                message: "Database unavailable for Auto-DJ analysis lookup.".into(),
+                is_error: true,
+            });
+            return;
+        };
+        let cur_idx = self.queue.current_index.unwrap_or(0);
+        if self.queue.items.len() <= cur_idx + 2 {
+            self.emit(AppEvent::Toast {
+                message: "Add at least 2 upcoming tracks to use Auto-DJ Harmonic Sort.".into(),
+                is_error: false,
+            });
+            return;
+        }
+        let anchor_q = self.queue.items.get(cur_idx).cloned();
+        let anchor_qid = anchor_q.as_ref().map(|q| q.queue_id);
+        let anchor_vid = anchor_q.and_then(|q| q.item.video_id);
+        let upcoming: Vec<(u64, Option<String>)> = self.queue.items[cur_idx + 1..]
+            .iter()
+            .map(|q| (q.queue_id, q.item.video_id.clone()))
+            .collect();
+
+        let enrich_tx = self.enrich_tx.clone();
+        tokio::spawn(async move {
+            let mut ids: Vec<String> = upcoming.iter().filter_map(|(_, v)| v.clone()).collect();
+            if let Some(av) = &anchor_vid {
+                ids.push(av.clone());
+            }
+            let analyses = db.load_track_analyses(&ids).await.unwrap_or_default();
+            let anchor_analysis = anchor_vid.as_deref().and_then(|v| analyses.get(v));
+            let candidates: Vec<Option<gt_core::TrackAnalysis>> = upcoming
+                .iter()
+                .map(|(_, vid)| vid.as_deref().and_then(|v| analyses.get(v).cloned()))
+                .collect();
+            let analyzed_count = candidates.iter().filter(|c| c.is_some()).count();
+            let order = sort_harmonic_indices(anchor_analysis, &candidates);
+            let ordered_queue_ids: Vec<u64> = order.into_iter().map(|i| upcoming[i].0).collect();
+            let _ = enrich_tx.send(EnrichmentUpdate::AutoDjOrderReady {
+                anchor_queue_id: anchor_qid,
+                ordered_queue_ids,
+                analyzed_count,
+            });
+        });
     }
 
     pub fn import_apo_profile(&mut self, name: &str, text: &str) {
@@ -658,6 +745,7 @@ impl PlaybackController {
     pub fn save_custom_lyrics(&self, video_id: String, lrc_text: String) {
         let db = self.db.clone();
         let tx = self.event_tx.clone();
+        let enrich_tx = self.enrich_tx.clone();
         let waker = Arc::clone(&self.waker);
         tokio::spawn(async move {
             if let Some(db) = db
@@ -678,7 +766,7 @@ impl PlaybackController {
             } else {
                 plain_text_to_document(&video_id, "Custom Lyrics", &lrc_text)
             };
-            let _ = tx.send(AppEvent::LyricsLoaded(doc));
+            let _ = enrich_tx.send(EnrichmentUpdate::LyricsLoaded(doc));
             let _ = tx.send(AppEvent::Toast {
                 message: "Saved custom lyrics locally.".into(),
                 is_error: false,
@@ -715,6 +803,12 @@ impl PlaybackController {
                     self.emit(AppEvent::SponsorSegmentsLoaded { video_id, segments });
                 }
             }
+            EnrichmentUpdate::LyricsLoaded(doc) => {
+                if current_vid == Some(doc.video_id.as_str()) {
+                    self.current_lyrics = Some(doc.clone());
+                    self.emit(AppEvent::LyricsLoaded(doc));
+                }
+            }
             EnrichmentUpdate::VideoVariants { video_id, variants } => {
                 if current_vid == Some(video_id.as_str()) {
                     self.video_variants = variants.clone();
@@ -733,6 +827,52 @@ impl PlaybackController {
                     && current_vid == Some(frame.video_id.as_str())
                 {
                     self.emit(AppEvent::VideoFrameReady(frame));
+                }
+            }
+            EnrichmentUpdate::DeviceProfileLoaded { device_name, state } => {
+                let current_key = self.active_device.as_deref().unwrap_or("System Default");
+                if current_key == device_name {
+                    self.sound_lab = state.clone();
+                    self.engine
+                        .send(EngineCommand::UpdateSoundLab(state.clone()));
+                    self.emit(AppEvent::SoundLabUpdated(state));
+                    self.emit(AppEvent::Toast {
+                        message: format!("Loaded Sound Lab profile for {device_name}."),
+                        is_error: false,
+                    });
+                }
+            }
+            EnrichmentUpdate::AutoDjOrderReady {
+                anchor_queue_id,
+                ordered_queue_ids,
+                analyzed_count,
+            } => {
+                let cur_idx = self.queue.current_index.unwrap_or(0);
+                let current_matches =
+                    self.queue.items.get(cur_idx).map(|q| q.queue_id) == anchor_queue_id;
+                if current_matches && self.queue.items.len() > cur_idx + 1 {
+                    let mut tail: Vec<QueueItem> = self.queue.items.drain(cur_idx + 1..).collect();
+                    let mut reordered = Vec::with_capacity(tail.len());
+                    for qid in ordered_queue_ids {
+                        if let Some(pos) = tail.iter().position(|q| q.queue_id == qid) {
+                            reordered.push(tail.remove(pos));
+                        }
+                    }
+                    reordered.extend(tail);
+                    self.queue.items.extend(reordered);
+                    self.emit_queue();
+                    let msg = if analyzed_count > 0 {
+                        format!(
+                            "Auto-DJ sorted queue harmonically ({analyzed_count} analyzed tracks)."
+                        )
+                    } else {
+                        "Auto-DJ sorted queue (play tracks to build local BPM & Camelot Key cache)."
+                            .to_string()
+                    };
+                    self.emit(AppEvent::Toast {
+                        message: msg,
+                        is_error: false,
+                    });
                 }
             }
         }
@@ -1131,8 +1271,24 @@ impl PlaybackController {
 
     pub fn select_device(&mut self, device: Option<String>) {
         self.active_device = device.clone();
-        self.engine.send(EngineCommand::SelectDevice(device));
+        self.engine
+            .send(EngineCommand::SelectDevice(device.clone()));
         self.list_devices();
+
+        if self.auto_switch_device_eq
+            && let Some(db) = self.db.clone()
+        {
+            let dev_key = device.unwrap_or_else(|| "System Default".to_string());
+            let enrich_tx = self.enrich_tx.clone();
+            tokio::spawn(async move {
+                if let Ok(Some(state)) = db.load_device_sound_profile(&dev_key).await {
+                    let _ = enrich_tx.send(EnrichmentUpdate::DeviceProfileLoaded {
+                        device_name: dev_key,
+                        state,
+                    });
+                }
+            });
+        }
     }
 
     /// Handles asynchronous events coming back from the real-time `gt-audio` thread.
@@ -1141,6 +1297,31 @@ impl PlaybackController {
             EngineEvent::Snapshot(snap) => {
                 if let Some(vs) = &self.video_session {
                     vs.sync_audio_clock(snap.position_ms, snap.status != PlaybackStatus::Playing);
+                }
+
+                // Podcast & DJ Mix Resume Memory: persist position every 5s (or on pause) for tracks >= 10 min.
+                const LONG_FORM_MIN_MS: u64 = 600_000;
+                if snap.duration_ms >= LONG_FORM_MIN_MS
+                    && let Some(vid) = self
+                        .queue
+                        .current_item()
+                        .and_then(|q| q.item.video_id.clone())
+                    && let Some(db) = self.db.clone()
+                {
+                    let paused_now = snap.status == PlaybackStatus::Paused
+                        && self.last_snapshot.status == PlaybackStatus::Playing;
+                    if paused_now || self.last_resume_save.elapsed() >= Duration::from_secs(5) {
+                        self.last_resume_save = Instant::now();
+                        let pos = snap.position_ms;
+                        let dur = snap.duration_ms;
+                        tokio::spawn(async move {
+                            if pos >= dur.saturating_mul(95) / 100 {
+                                let _ = db.clear_resume_position(&vid).await;
+                            } else if pos >= 10_000 {
+                                let _ = db.save_resume_position(&vid, pos, dur).await;
+                            }
+                        });
+                    }
                 }
 
                 // SponsorBlock automatic skipping when playing inside a tagged non-music/intro/outro segment.
@@ -1167,9 +1348,17 @@ impl PlaybackController {
                 self.emit(AppEvent::PlaybackUpdated(snap));
             }
             EngineEvent::Telemetry(tel) => {
+                self.last_telemetry = *tel;
                 self.emit(AppEvent::AudioTelemetryUpdated(tel));
             }
             EngineEvent::AnalysisReady { video_id, analysis } => {
+                if let Some(db) = self.db.clone() {
+                    let vid = video_id.clone();
+                    let an = analysis.clone();
+                    tokio::spawn(async move {
+                        let _ = db.save_track_analysis(&vid, &an).await;
+                    });
+                }
                 self.emit(AppEvent::TrackAnalysisLoaded { video_id, analysis });
             }
             EngineEvent::ApproachingEnd { .. } => {
@@ -1180,6 +1369,12 @@ impl PlaybackController {
                 played_ms,
                 gapless_swapped_to,
             } => {
+                if let Some(db) = self.db.clone() {
+                    let vid = video_id.clone();
+                    tokio::spawn(async move {
+                        let _ = db.clear_resume_position(&vid).await;
+                    });
+                }
                 // Record completed listen in local SQLite analytics.
                 if let Some(cur) = self.queue.current_item()
                     && cur.item.video_id.as_deref() == Some(video_id.as_str())
@@ -1231,6 +1426,7 @@ impl PlaybackController {
         };
 
         self.video_session = None;
+        self.current_lyrics = None;
         self.sponsor_segments.clear();
         self.skipped_segment_uuids.clear();
         self.video_variants.clear();
@@ -1260,7 +1456,7 @@ impl PlaybackController {
         let track_sub = cur.item.subtitle.clone();
 
         tokio::spawn(async move {
-            let override_data = if let Some(db) = &db {
+            let mut override_data = if let Some(db) = &db {
                 db.get_track_override(&video_id).await.ok().flatten()
             } else {
                 None
@@ -1269,6 +1465,31 @@ impl PlaybackController {
                 video_id: video_id.clone(),
                 override_data: override_data.clone(),
             });
+
+            // Auto-resume saved position for long-form podcasts & DJ mixes when no manual trim_start is set.
+            if override_data
+                .as_ref()
+                .and_then(|o| o.trim_start_ms)
+                .is_none()
+                && let Some(db) = &db
+                && let Ok(Some((saved_ms, saved_dur))) = db.load_resume_position(&video_id).await
+                && saved_ms >= 10_000
+                && saved_ms + 15_000 < saved_dur
+            {
+                let ov =
+                    override_data.get_or_insert_with(|| TrackOverride::empty(video_id.clone()));
+                ov.trim_start_ms = Some(saved_ms);
+                let total_secs = saved_ms / 1000;
+                let mins = total_secs / 60;
+                let secs = total_secs % 60;
+                let _ = event_tx.send(AppEvent::Toast {
+                    message: format!("Resumed at {mins}:{secs:02}."),
+                    is_error: false,
+                });
+                if let Some(w) = waker.lock().as_ref() {
+                    w.wake();
+                }
+            }
 
             // 1. Direct local audio file (`local:<path>`)
             if let Some(path_str) = video_id.strip_prefix("local:")
@@ -1375,17 +1596,13 @@ impl PlaybackController {
             let vid = video_id.clone();
             let title = item.title.clone();
             let artist = item.subtitle.clone();
-            let tx = self.event_tx.clone();
-            let waker = Arc::clone(&self.waker);
+            let enrich_tx = self.enrich_tx.clone();
             tokio::spawn(async move {
                 if let Some(doc) =
                     fetch_lyrics_for_track(&http, &api, db.as_deref(), &vid, &title, &artist, None)
                         .await
                 {
-                    let _ = tx.send(AppEvent::LyricsLoaded(doc));
-                    if let Some(w) = waker.lock().as_ref() {
-                        w.wake();
-                    }
+                    let _ = enrich_tx.send(EnrichmentUpdate::LyricsLoaded(doc));
                 }
             });
         }

@@ -15,25 +15,128 @@ pub const TITLE_BAR_LEFT_INTERACTIVE_WIDTH: f32 = 104.0;
 /// Right logical width reserved for interactive window controls (Minimize / Maximize / Close).
 pub const TITLE_BAR_RIGHT_INTERACTIVE_WIDTH: f32 = 148.0;
 
-/// Navigation events emitted by native OS mouse Back/Forward buttons or multimedia keys.
+/// Navigation events emitted by native OS mouse Back/Forward buttons or multimedia/fullscreen keys.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WindowNavEvent {
     Back,
     Forward,
+    ToggleFullscreen,
 }
 
-/// Cross-platform handle to control the host native window (minimize, maximize/restore, close).
+#[cfg(target_os = "windows")]
+type SavedRestoreSlot = std::sync::Arc<std::sync::Mutex<Option<([i32; 4], bool)>>>;
+
+/// Cross-platform handle to control the host native window (minimize, maximize/restore, fullscreen, close).
 #[derive(Debug, Clone, Default)]
 pub struct WindowChromeHandle {
     #[cfg(target_os = "windows")]
     hwnd: isize,
     custom_titlebar_active: bool,
+    fullscreen: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(target_os = "windows")]
+    saved_restore: SavedRestoreSlot,
 }
 
 impl WindowChromeHandle {
     /// Returns `true` when the custom Liquid Glass title bar is active (seamless frameless glass).
     pub fn is_custom_titlebar_active(&self) -> bool {
         self.custom_titlebar_active
+    }
+
+    /// Returns `true` when true OS borderless fullscreen mode is currently active.
+    pub fn is_fullscreen(&self) -> bool {
+        self.fullscreen.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Enters or exits native borderless monitor fullscreen cleanly, restoring exact prior
+    /// window geometry and maximized state on exit.
+    pub fn set_fullscreen(&self, enable: bool) {
+        let prev = self
+            .fullscreen
+            .swap(enable, std::sync::atomic::Ordering::Relaxed);
+        if prev == enable {
+            return;
+        }
+        #[cfg(target_os = "windows")]
+        if self.hwnd != 0 {
+            use std::mem::size_of;
+            use windows_sys::Win32::Foundation::{HWND, RECT};
+            use windows_sys::Win32::Graphics::Gdi::{
+                GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+            };
+            use windows_sys::Win32::UI::WindowsAndMessaging::{
+                GetWindowRect, IsZoomed, SW_MAXIMIZE, SW_RESTORE, SWP_FRAMECHANGED,
+                SWP_NOOWNERZORDER, SetWindowPos, ShowWindow,
+            };
+
+            let hwnd = self.hwnd as HWND;
+            unsafe {
+                if enable {
+                    let was_max = IsZoomed(hwnd) != 0;
+                    let mut wr = RECT {
+                        left: 0,
+                        top: 0,
+                        right: 0,
+                        bottom: 0,
+                    };
+                    let _ = GetWindowRect(hwnd, &mut wr);
+                    if let Ok(mut guard) = self.saved_restore.lock() {
+                        *guard = Some(([wr.left, wr.top, wr.right, wr.bottom], was_max));
+                    }
+                    if was_max {
+                        ShowWindow(hwnd, SW_RESTORE);
+                    }
+                    let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                    let mut mi = MONITORINFO {
+                        cbSize: size_of::<MONITORINFO>() as u32,
+                        rcMonitor: RECT {
+                            left: 0,
+                            top: 0,
+                            right: 0,
+                            bottom: 0,
+                        },
+                        rcWork: RECT {
+                            left: 0,
+                            top: 0,
+                            right: 0,
+                            bottom: 0,
+                        },
+                        dwFlags: 0,
+                    };
+                    if GetMonitorInfoW(monitor, &mut mi) != 0 {
+                        let r = mi.rcMonitor;
+                        SetWindowPos(
+                            hwnd,
+                            std::ptr::null_mut(),
+                            r.left,
+                            r.top,
+                            r.right - r.left,
+                            r.bottom - r.top,
+                            SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
+                        );
+                    }
+                } else {
+                    let restore = self.saved_restore.lock().ok().and_then(|mut g| g.take());
+                    if let Some(([l, t, r, b], was_max)) = restore {
+                        if was_max {
+                            ShowWindow(hwnd, SW_MAXIMIZE);
+                        } else {
+                            SetWindowPos(
+                                hwnd,
+                                std::ptr::null_mut(),
+                                l,
+                                t,
+                                (r - l).max(860),
+                                (b - t).max(560),
+                                SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
+                            );
+                        }
+                    } else {
+                        ShowWindow(hwnd, SW_RESTORE);
+                    }
+                }
+            }
+        }
     }
 
     /// Creates a handle with custom title bar enabled for headless UI layout testing.
@@ -43,6 +146,9 @@ impl WindowChromeHandle {
             #[cfg(target_os = "windows")]
             hwnd: 0,
             custom_titlebar_active: true,
+            fullscreen: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            #[cfg(target_os = "windows")]
+            saved_restore: std::sync::Arc::new(std::sync::Mutex::new(None)),
         }
     }
 
@@ -183,6 +289,8 @@ pub fn attach_win32_window_chrome(
     WindowChromeHandle {
         hwnd: hwnd_raw,
         custom_titlebar_active: true,
+        fullscreen: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        saved_restore: std::sync::Arc::new(std::sync::Mutex::new(None)),
     }
 }
 
@@ -199,12 +307,13 @@ mod win32_impl {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GetWindowRect, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT,
         HTTOP, HTTOPLEFT, HTTOPRIGHT, IsZoomed, MINMAXINFO, NCCALCSIZE_PARAMS, WM_APPCOMMAND,
-        WM_ERASEBKGND, WM_GETMINMAXINFO, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_XBUTTONDOWN,
-        WM_XBUTTONUP, XBUTTON1, XBUTTON2,
+        WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST,
+        WM_XBUTTONDOWN, WM_XBUTTONUP, XBUTTON1, XBUTTON2,
     };
 
     const APPCOMMAND_BROWSER_BACKWARD: u32 = 1;
     const APPCOMMAND_BROWSER_FORWARD: u32 = 2;
+    const VK_F11_CODE: usize = 0x7A;
     const MIN_WINDOW_LOGICAL_W: f32 = 860.0;
     const MIN_WINDOW_LOGICAL_H: f32 = 560.0;
 
@@ -243,6 +352,14 @@ mod win32_impl {
                     }
                 }
                 return 0;
+            }
+
+            WM_KEYDOWN if wparam == VK_F11_CODE && (lparam & (1 << 30)) == 0 => {
+                if dw_ref_data != 0 {
+                    let state = unsafe { &*(dw_ref_data as *const SubclassState) };
+                    (state.on_nav)(WindowNavEvent::ToggleFullscreen);
+                    return 0;
+                }
             }
 
             WM_ERASEBKGND => {

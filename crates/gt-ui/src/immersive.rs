@@ -1,4 +1,4 @@
-use gt_core::{AppCommand, MediaMode, SponsorSegment, TrackChapter, VisualizerMode};
+use gt_core::{AppCommand, MediaMode, NavSection, SponsorSegment, TrackChapter, VisualizerMode};
 use rust_glass::context::Order;
 use rust_glass::input::Key;
 use rust_glass::prelude::*;
@@ -89,20 +89,33 @@ pub fn show_immersive_overlay(app: &mut GlassTubeApp, ctx: &mut Context, area: R
                 // Visualizer mode selector (compact labels so right edge never clips)
                 for mode in VisualizerMode::ALL {
                     let short_label = match mode {
-                        VisualizerMode::SpectrumBars => "Spectrum",
+                        VisualizerMode::SpectrumBars => "Spec",
                         VisualizerMode::Oscilloscope => "Wave",
-                        VisualizerMode::AmbientPulse => "Ambient",
+                        VisualizerMode::CircularHalo => "Halo",
+                        VisualizerMode::AuroraRibbons => "Aurora",
+                        VisualizerMode::AmbientPulse => "Glow",
                         VisualizerMode::Off => "Off",
                     };
                     let btn = if app.visualizer_mode == mode {
-                        ui.prominent_button(short_label)
+                        ui.add(Button::new(short_label).small().prominent())
                     } else {
-                        ui.button(short_label)
+                        ui.add(Button::new(short_label).small().clear())
                     };
                     show_full_text_tooltip(ui, &btn, mode.label());
                     if btn.clicked() {
                         app.visualizer_mode = mode;
                     }
+                }
+
+                let studio_btn = ui.add(Button::new("Studio").icon(Icon::Palette).small().clear());
+                show_full_text_tooltip(
+                    ui,
+                    &studio_btn,
+                    "Open Full-Screen Generative Visualizer Studio",
+                );
+                if studio_btn.clicked() {
+                    app.show_immersive = false;
+                    app.navigate_to(NavSection::Visualizer);
                 }
 
                 ui.space(4.0);
@@ -809,6 +822,94 @@ fn paint_visualizer(app: &GlassTubeApp, ui: &mut Ui, r: Rect) {
                 p.line(a, b, 8.5, col.alpha(0.16));
                 p.line(a, b, 3.8, col.alpha(0.48));
                 p.line(a, b, 1.8, blend_color(col, Color::WHITE, 0.55).alpha(0.95));
+            }
+        }
+        VisualizerMode::CircularHalo => {
+            let center = r.center();
+            let base_r = (r.height().min(r.width()) * 0.24).max(16.0);
+            let max_ray = (r.height() * 0.22).max(14.0);
+            let bass = app.audio_telemetry.bass;
+            let ph = app.viz_phase;
+
+            // Concentric reactive bass shockwave halo
+            let halo_r = base_r * (1.0 + bass * 0.28);
+            p.fill(
+                Rect::from_center_size(center, vec2(halo_r * 2.4, halo_r * 2.4)),
+                Corner::Capsule,
+                primary.alpha(0.14 + bass * 0.16),
+            );
+            p.stroke(
+                Rect::from_center_size(center, vec2(halo_r * 2.0, halo_r * 2.0)),
+                Corner::Capsule,
+                1.6,
+                primary.alpha(0.45 + bass * 0.45),
+            );
+
+            // 64 radial frequency spokes spinning gently around the orbital core
+            let count = 64usize;
+            for i in 0..count {
+                let frac = i as f32 / count as f32;
+                let mirror = (frac * 2.0 - 1.0).abs();
+                let b_idx = ((mirror * 31.0) as usize).min(31);
+                let lvl = app.viz_smoothed[b_idx].clamp(0.05, 1.0);
+                let ang = frac * std::f32::consts::TAU + ph * 0.22;
+                let dir = vec2(ang.cos(), ang.sin());
+                let a = center + dir * (base_r * 0.96);
+                let b = center + dir * (base_r + lvl * max_ray * (1.0 + bass * 0.35));
+                let col = blend_color(primary, secondary, mirror);
+                p.line(a, b, 3.6, col.alpha(0.24));
+                p.line(a, b, 1.8, blend_color(col, Color::WHITE, 0.35).alpha(0.92));
+            }
+        }
+        VisualizerMode::AuroraRibbons => {
+            let pad_x = 8.0;
+            let inner_w = (r.width() - pad_x * 2.0).max(40.0);
+            let ph = app.viz_phase;
+            let bass = app.audio_telemetry.bass;
+            let mids = app.audio_telemetry.mids;
+            let treble = app.audio_telemetry.treble;
+            let steps = 40usize;
+            let dx = inner_w / (steps - 1) as f32;
+
+            let ribbons = [
+                (0.32_f32, bass, primary, 1.1_f32, 0.0_f32),
+                (
+                    0.52_f32,
+                    mids,
+                    blend_color(primary, secondary, 0.5),
+                    1.6_f32,
+                    1.7_f32,
+                ),
+                (0.70_f32, treble, secondary, 2.2_f32, 3.3_f32),
+            ];
+
+            for (y_frac, energy, col, freq, offset) in ribbons {
+                let base_y = r.min.y + r.height() * y_frac;
+                let amp = r.height() * (0.10 + energy * 0.20);
+                let mut prev = vec2(r.min.x + pad_x, base_y);
+                for s in 0..steps {
+                    let t = s as f32 / (steps - 1) as f32;
+                    let w_idx = ((t * 63.0) as usize).min(63);
+                    let wv = app.audio_telemetry.waveform[w_idx] * 0.25;
+                    let y = base_y
+                        + (t * std::f32::consts::TAU * freq + ph * 1.4 + offset).sin() * amp
+                        + wv * r.height() * 0.25;
+                    let pt = vec2(
+                        r.min.x + pad_x + s as f32 * dx,
+                        y.clamp(r.min.y + 6.0, r.max.y - 6.0),
+                    );
+                    if s > 0 {
+                        p.line(prev, pt, 10.0, col.alpha(0.14));
+                        p.line(prev, pt, 4.2, col.alpha(0.42));
+                        p.line(
+                            prev,
+                            pt,
+                            1.6,
+                            blend_color(col, Color::WHITE, 0.45).alpha(0.92),
+                        );
+                    }
+                    prev = pt;
+                }
             }
         }
         VisualizerMode::AmbientPulse => {

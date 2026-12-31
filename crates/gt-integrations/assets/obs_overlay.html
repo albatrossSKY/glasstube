@@ -1,0 +1,213 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>GlassTube OBS Now Playing Overlay</title>
+  <style>
+    :root {
+      --accent: rgb(242, 56, 77);
+      --secondary: rgb(148, 31, 107);
+      --card-bg: rgba(14, 15, 22, 0.72);
+      --text: #ffffff;
+      --muted: rgba(255, 255, 255, 0.72);
+      --rim: rgba(255, 255, 255, 0.24);
+    }
+    body.light {
+      --card-bg: rgba(248, 250, 255, 0.78);
+      --text: #11131a;
+      --muted: rgba(17, 19, 26, 0.68);
+      --rim: rgba(255, 255, 255, 0.65);
+    }
+    body.neon {
+      --card-bg: rgba(10, 6, 22, 0.76);
+      --rim: color-mix(in srgb, var(--accent) 70%, white);
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: transparent !important;
+      overflow: hidden;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", Roboto, sans-serif;
+    }
+    .wrap {
+      padding: 14px;
+      display: inline-block;
+    }
+    .card {
+      position: relative;
+      display: flex;
+      align-items: center;
+      gap: 16px;
+      width: 540px;
+      padding: 14px 18px 14px 14px;
+      border-radius: 22px;
+      background:
+        linear-gradient(135deg, color-mix(in srgb, var(--accent) 22%, var(--card-bg)), color-mix(in srgb, var(--secondary) 16%, var(--card-bg)));
+      backdrop-filter: blur(22px) saturate(175%);
+      -webkit-backdrop-filter: blur(22px) saturate(175%);
+      border: 1px solid var(--rim);
+      box-shadow: 0 14px 36px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.28);
+      color: var(--text);
+      transform: translateY(0);
+      opacity: 1;
+      transition: opacity 0.45s ease, transform 0.45s cubic-bezier(0.22, 1, 0.36, 1);
+    }
+    .card.hidden {
+      opacity: 0;
+      transform: translateY(18px);
+    }
+    body.compact .card { width: 410px; padding: 10px 14px 10px 10px; gap: 12px; }
+    .art {
+      width: 82px;
+      height: 82px;
+      border-radius: 14px;
+      overflow: hidden;
+      flex-shrink: 0;
+      background: rgba(255,255,255,0.1);
+      border: 1px solid rgba(255,255,255,0.22);
+      box-shadow: 0 8px 22px color-mix(in srgb, var(--accent) 40%, rgba(0,0,0,0.45));
+      display: grid;
+      place-items: center;
+      font-size: 32px;
+    }
+    body.compact .art { width: 60px; height: 60px; }
+    .art img { width: 100%; height: 100%; object-fit: cover; display: block; }
+    .info { flex: 1; min-width: 0; }
+    .kicker {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 10px;
+      font-weight: 700;
+      letter-spacing: 0.12em;
+      text-transform: uppercase;
+      color: color-mix(in srgb, var(--accent) 65%, var(--text));
+      margin-bottom: 3px;
+    }
+    .title {
+      font-size: 20px;
+      font-weight: 800;
+      line-height: 1.15;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    body.compact .title { font-size: 16px; }
+    .artist {
+      font-size: 13px;
+      color: var(--muted);
+      margin-top: 2px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .lyric {
+      font-size: 12px;
+      font-weight: 600;
+      margin-top: 5px;
+      color: var(--text);
+      opacity: 0.92;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .lyric:empty { display: none; }
+    .bar-row { display: flex; align-items: center; gap: 10px; margin-top: 8px; }
+    .track { flex: 1; height: 5px; border-radius: 999px; background: rgba(255,255,255,0.18); overflow: hidden; }
+    .fill { height: 100%; width: 0%; background: var(--accent); border-radius: 999px; transition: width 0.12s linear; }
+    canvas#viz { width: 84px; height: 22px; flex-shrink: 0; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div id="card" class="card hidden">
+      <div id="art" class="art">♪</div>
+      <div class="info">
+        <div class="kicker"><span>NOW PLAYING</span><span id="time">0:00 / 0:00</span></div>
+        <div id="title" class="title">GlassTube</div>
+        <div id="artist" class="artist">Waiting for track…</div>
+        <div id="lyric" class="lyric"></div>
+        <div class="bar-row">
+          <div class="track"><div id="fill" class="fill"></div></div>
+          <canvas id="viz" width="84" height="22"></canvas>
+        </div>
+      </div>
+    </div>
+  </div>
+  <script>
+    const params = new URLSearchParams(location.search);
+    if (params.get('theme') === 'light') document.body.classList.add('light');
+    if (params.get('theme') === 'neon') document.body.classList.add('neon');
+    if (params.get('compact') === '1') document.body.classList.add('compact');
+    const alwaysShow = params.get('always') === '1';
+
+    let lastArt = null;
+    const fmt = ms => {
+      const s = Math.floor((ms || 0) / 1000);
+      return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+    };
+
+    function drawViz(bands, accent) {
+      const c = document.getElementById('viz');
+      const ctx = c.getContext('2d');
+      ctx.clearRect(0, 0, c.width, c.height);
+      const n = 14, gap = 2, bw = (c.width - gap * (n - 1)) / n;
+      for (let i = 0; i < n; i++) {
+        const v = Math.max(0.1, Math.min(1, bands ? bands[i * 2] || 0 : 0));
+        const h = v * c.height;
+        ctx.fillStyle = accent;
+        ctx.beginPath();
+        ctx.roundRect(i * (bw + gap), c.height - h, bw, h, 2);
+        ctx.fill();
+      }
+    }
+
+    function apply(s) {
+      const card = document.getElementById('card');
+      const show = alwaysShow || (s.is_playing && s.title && s.title !== 'Nothing Playing');
+      card.classList.toggle('hidden', !show);
+
+      const [ar, ag, ab] = (s.accent_rgb || [0.95, 0.22, 0.30]).map(v => Math.round(v * 255));
+      const [sr, sg, sb] = (s.secondary_rgb || [0.58, 0.12, 0.42]).map(v => Math.round(v * 255));
+      const accent = `rgb(${ar},${ag},${ab})`;
+      document.documentElement.style.setProperty('--accent', accent);
+      document.documentElement.style.setProperty('--secondary', `rgb(${sr},${sg},${sb})`);
+
+      document.getElementById('title').textContent = s.title || 'GlassTube';
+      document.getElementById('artist').textContent = s.artist || '';
+      document.getElementById('lyric').textContent = s.lyric_current || '';
+      document.getElementById('time').textContent = `${fmt(s.position_ms)} / ${fmt(s.duration_ms)}`;
+      const pct = s.duration_ms > 0 ? Math.min(100, (s.position_ms / s.duration_ms) * 100) : 0;
+      document.getElementById('fill').style.width = `${pct.toFixed(1)}%`;
+
+      if (s.thumbnail_url !== lastArt) {
+        lastArt = s.thumbnail_url;
+        const art = document.getElementById('art');
+        art.innerHTML = s.thumbnail_url
+          ? `<img src="${s.thumbnail_url.replace(/"/g, '&quot;')}" alt="" />`
+          : '♪';
+      }
+      drawViz(s.bands, accent);
+    }
+
+    async function pollFallback() {
+      try {
+        const res = await fetch('/api/now-playing');
+        if (res.ok) apply(await res.json());
+      } catch {}
+    }
+
+    function connect() {
+      const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+      const ws = new WebSocket(`${proto}://${location.host}/ws?readonly=1`);
+      ws.onmessage = ev => { try { apply(JSON.parse(ev.data)); } catch {} };
+      ws.onclose = () => { pollFallback(); setTimeout(connect, 2000); };
+      ws.onerror = () => ws.close();
+    }
+
+    pollFallback();
+    connect();
+  </script>
+</body>
+</html>

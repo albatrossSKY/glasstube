@@ -373,6 +373,32 @@ impl LibraryTab {
     }
 }
 
+/// A raw parsed source track extracted from Spotify, Apple Music, CSV, M3U, or plain-text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportTrackSource {
+    pub title: String,
+    pub artist: String,
+}
+
+/// One row inside the interactive Playlist Importer match preview table.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ImportMatchRow {
+    pub source_title: String,
+    pub source_artist: String,
+    pub matched: Option<MediaItem>,
+    /// Normalized fuzzy match score (`0.0..=1.0`).
+    pub confidence: f32,
+    pub selected: bool,
+}
+
+/// Complete match preview returned by the Spotify / Apple Music / Text playlist importer.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ImportPreviewState {
+    pub playlist_title: String,
+    pub source_label: String,
+    pub rows: Vec<ImportMatchRow>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

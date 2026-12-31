@@ -1,0 +1,380 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover" />
+  <meta name="theme-color" content="#0b0c12" />
+  <title>GlassTube Remote</title>
+  <style>
+    :root {
+      --accent: rgb(242, 56, 77);
+      --secondary: rgb(148, 31, 107);
+      --bg: #08090e;
+      --glass: rgba(255, 255, 255, 0.08);
+      --glass-strong: rgba(255, 255, 255, 0.14);
+      --border: rgba(255, 255, 255, 0.16);
+      --text: #f7f8fc;
+      --muted: rgba(247, 248, 252, 0.65);
+    }
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+    body {
+      margin: 0;
+      min-height: 100dvh;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", Roboto, sans-serif;
+      color: var(--text);
+      background:
+        radial-gradient(circle at 18% 12%, color-mix(in srgb, var(--accent) 34%, transparent), transparent 48%),
+        radial-gradient(circle at 86% 84%, color-mix(in srgb, var(--secondary) 30%, transparent), transparent 52%),
+        var(--bg);
+      padding: max(16px, env(safe-area-inset-top)) 16px max(24px, env(safe-area-inset-bottom));
+      display: flex;
+      justify-content: center;
+    }
+    .shell {
+      width: 100%;
+      max-width: 460px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .glass {
+      background: var(--glass);
+      backdrop-filter: blur(26px) saturate(160%);
+      -webkit-backdrop-filter: blur(26px) saturate(160%);
+      border: 1px solid var(--border);
+      border-radius: 22px;
+      box-shadow: 0 18px 48px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.22);
+    }
+    .topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 12px 16px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+    }
+    .dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 999px;
+      background: #4ade80;
+      box-shadow: 0 0 10px #4ade80;
+    }
+    .dot.off { background: #f87171; box-shadow: 0 0 10px #f87171; }
+    .status { font-size: 12px; color: var(--muted); }
+    .hero { padding: 18px; display: flex; flex-direction: column; align-items: center; text-align: center; gap: 14px; }
+    .art-wrap {
+      width: min(260px, 68vw);
+      aspect-ratio: 1;
+      border-radius: 18px;
+      overflow: hidden;
+      background: rgba(255, 255, 255, 0.06);
+      border: 1px solid rgba(255, 255, 255, 0.18);
+      box-shadow: 0 16px 40px color-mix(in srgb, var(--accent) 30%, rgba(0,0,0,0.6));
+      display: grid;
+      place-items: center;
+    }
+    .art-wrap img { width: 100%; height: 100%; object-fit: cover; display: block; }
+    .art-fallback { font-size: 54px; opacity: 0.55; }
+    .meta { width: 100%; }
+    .title { font-size: 20px; font-weight: 700; line-height: 1.2; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .artist { font-size: 14px; color: var(--muted); margin-top: 4px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .lyric {
+      margin-top: 8px;
+      min-height: 22px;
+      font-size: 13px;
+      font-weight: 600;
+      color: #fff;
+      background: color-mix(in srgb, var(--accent) 22%, rgba(255,255,255,0.06));
+      border-radius: 999px;
+      padding: 5px 12px;
+      display: inline-block;
+      max-width: 100%;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .lyric:empty { display: none; }
+    canvas#eq { width: 100%; height: 34px; display: block; }
+    .seek-box { width: 100%; }
+    input[type="range"] {
+      width: 100%;
+      accent-color: var(--accent);
+      cursor: pointer;
+    }
+    .times { display: flex; justify-content: space-between; font-size: 11px; color: var(--muted); margin-top: 2px; font-variant-numeric: tabular-nums; }
+    .controls { display: flex; align-items: center; justify-content: center; gap: 18px; width: 100%; }
+    button {
+      appearance: none;
+      border: 1px solid var(--border);
+      background: var(--glass-strong);
+      color: var(--text);
+      border-radius: 999px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: transform 0.12s ease, background 0.15s ease;
+    }
+    button:active { transform: scale(0.94); }
+    .ctrl-btn { width: 52px; height: 52px; font-size: 20px; display: grid; place-items: center; }
+    .play-btn {
+      width: 66px;
+      height: 66px;
+      font-size: 26px;
+      background: var(--accent);
+      border-color: rgba(255,255,255,0.35);
+      box-shadow: 0 10px 26px color-mix(in srgb, var(--accent) 45%, transparent);
+    }
+    .vol-row { display: flex; align-items: center; gap: 10px; width: 100%; padding-top: 4px; }
+    .vol-btn { width: 38px; height: 38px; font-size: 16px; flex-shrink: 0; }
+    .card { padding: 14px 16px; }
+    .card h3 { margin: 0 0 10px; font-size: 13px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); }
+    .search-row { display: flex; gap: 8px; }
+    .search-row input {
+      flex: 1;
+      min-width: 0;
+      background: rgba(0, 0, 0, 0.28);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      color: var(--text);
+      padding: 10px 12px;
+      font-size: 14px;
+      outline: none;
+    }
+    .search-row button { padding: 0 16px; border-radius: 14px; background: var(--accent); border-color: transparent; }
+    .queue { display: flex; flex-direction: column; gap: 6px; max-height: 280px; overflow-y: auto; }
+    .q-item {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 8px 10px;
+      border-radius: 12px;
+      background: rgba(255,255,255,0.04);
+      border: 1px solid transparent;
+      text-align: left;
+      width: 100%;
+    }
+    .q-item.cur { background: color-mix(in srgb, var(--accent) 24%, rgba(255,255,255,0.06)); border-color: color-mix(in srgb, var(--accent) 55%, transparent); }
+    .q-idx { width: 22px; font-size: 12px; color: var(--muted); text-align: center; flex-shrink: 0; }
+    .q-info { min-width: 0; flex: 1; }
+    .q-t { font-size: 13px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .q-s { font-size: 11px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .pin-modal {
+      position: fixed;
+      inset: 0;
+      background: rgba(4, 5, 10, 0.86);
+      backdrop-filter: blur(18px);
+      display: none;
+      place-items: center;
+      padding: 20px;
+      z-index: 20;
+    }
+    .pin-modal.show { display: grid; }
+    .pin-card { width: 100%; max-width: 340px; padding: 22px; text-align: center; }
+    .pin-card input { width: 100%; text-align: center; font-size: 22px; letter-spacing: 0.25em; padding: 10px; border-radius: 14px; border: 1px solid var(--border); background: rgba(0,0,0,0.35); color: #fff; margin: 12px 0; }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <div class="glass topbar">
+      <div class="brand"><span id="dot" class="dot off"></span>GlassTube Remote</div>
+      <div id="status" class="status">Connecting…</div>
+    </div>
+
+    <div class="glass hero">
+      <div class="art-wrap" id="artWrap"><div class="art-fallback">♪</div></div>
+      <div class="meta">
+        <div id="title" class="title">Nothing Playing</div>
+        <div id="artist" class="artist">GlassTube</div>
+        <div id="lyric" class="lyric"></div>
+      </div>
+      <canvas id="eq" width="380" height="48"></canvas>
+      <div class="seek-box">
+        <input id="seek" type="range" min="0" max="1000" value="0" />
+        <div class="times"><span id="pos">0:00</span><span id="dur">0:00</span></div>
+      </div>
+      <div class="controls">
+        <button class="ctrl-btn" id="prev" aria-label="Previous">⏮</button>
+        <button class="ctrl-btn play-btn" id="play" aria-label="Play or Pause">▶</button>
+        <button class="ctrl-btn" id="next" aria-label="Next">⏭</button>
+      </div>
+      <div class="vol-row">
+        <button class="vol-btn" id="mute" aria-label="Mute">🔊</button>
+        <input id="vol" type="range" min="0" max="100" value="85" />
+      </div>
+    </div>
+
+    <div class="glass card">
+      <h3>Search &amp; Play on YouTube Music</h3>
+      <form class="search-row" id="searchForm">
+        <input id="searchInput" placeholder="Song or artist name…" autocomplete="off" />
+        <button type="submit">Play</button>
+      </form>
+    </div>
+
+    <div class="glass card">
+      <h3>Up Next Queue</h3>
+      <div id="queue" class="queue"></div>
+    </div>
+  </div>
+
+  <div id="pinModal" class="pin-modal">
+    <div class="glass pin-card">
+      <h2 style="margin:0 0 6px;font-size:18px;">Enter Pairing PIN</h2>
+      <div class="status">Set in GlassTube Settings → LAN Remote</div>
+      <input id="pinInput" inputmode="numeric" maxlength="12" placeholder="••••" />
+      <button id="pinSubmit" style="width:100%;padding:12px;background:var(--accent);border-color:transparent;">Connect</button>
+    </div>
+  </div>
+
+  <script>
+    let ws = null, lastSnap = null, scrubbing = false, volDragging = false, lastArt = null;
+    let pin = new URLSearchParams(location.search).get('pin') || localStorage.getItem('gt_pin') || '';
+
+    const fmt = ms => {
+      const s = Math.floor((ms || 0) / 1000);
+      return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+    };
+
+    const send = obj => {
+      if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj));
+    };
+
+    function drawEq(bands, accentCss) {
+      const c = document.getElementById('eq');
+      const ctx = c.getContext('2d');
+      ctx.clearRect(0, 0, c.width, c.height);
+      if (!bands || !bands.length) return;
+      const n = 24;
+      const gap = 4;
+      const bw = (c.width - gap * (n - 1)) / n;
+      for (let i = 0; i < n; i++) {
+        const v = Math.max(0.06, Math.min(1, bands[i] || 0));
+        const h = v * (c.height - 6);
+        ctx.fillStyle = accentCss;
+        ctx.globalAlpha = 0.35 + v * 0.65;
+        ctx.beginPath();
+        ctx.roundRect(i * (bw + gap), c.height - h, bw, h, 4);
+        ctx.fill();
+      }
+      ctx.globalAlpha = 1;
+    }
+
+    function render(s) {
+      lastSnap = s;
+      const [ar, ag, ab] = (s.accent_rgb || [0.95, 0.22, 0.30]).map(v => Math.round(v * 255));
+      const [sr, sg, sb] = (s.secondary_rgb || [0.58, 0.12, 0.42]).map(v => Math.round(v * 255));
+      const accentCss = `rgb(${ar},${ag},${ab})`;
+      document.documentElement.style.setProperty('--accent', accentCss);
+      document.documentElement.style.setProperty('--secondary', `rgb(${sr},${sg},${sb})`);
+
+      document.getElementById('title').textContent = s.title || 'Nothing Playing';
+      document.getElementById('artist').textContent = s.artist || 'GlassTube';
+      document.getElementById('lyric').textContent = s.lyric_current || '';
+      document.getElementById('play').textContent = s.is_playing ? '⏸' : '▶';
+      document.getElementById('mute').textContent = s.muted ? '🔇' : '🔊';
+      document.getElementById('pos').textContent = fmt(s.position_ms);
+      document.getElementById('dur').textContent = fmt(s.duration_ms);
+
+      if (!scrubbing && s.duration_ms > 0) {
+        document.getElementById('seek').value = Math.round((s.position_ms / s.duration_ms) * 1000);
+      }
+      if (!volDragging) {
+        document.getElementById('vol').value = Math.round((s.volume ?? 0.85) * 100);
+      }
+
+      if (s.thumbnail_url !== lastArt) {
+        lastArt = s.thumbnail_url;
+        const wrap = document.getElementById('artWrap');
+        wrap.innerHTML = s.thumbnail_url
+          ? `<img src="${s.thumbnail_url.replace(/"/g, '&quot;')}" alt="Cover" />`
+          : '<div class="art-fallback">♪</div>';
+      }
+
+      drawEq(s.bands, accentCss);
+
+      const qEl = document.getElementById('queue');
+      const items = s.queue || [];
+      if (qEl.dataset.sig !== items.map(i => `${i.index}:${i.is_current}:${i.title}`).join('|')) {
+        qEl.dataset.sig = items.map(i => `${i.index}:${i.is_current}:${i.title}`).join('|');
+        qEl.innerHTML = items.length ? '' : '<div class="status">Queue is empty.</div>';
+        for (const it of items) {
+          const b = document.createElement('button');
+          b.className = 'q-item' + (it.is_current ? ' cur' : '');
+          b.innerHTML = `<div class="q-idx">${it.is_current ? '▶' : it.index + 1}</div>
+            <div class="q-info"><div class="q-t"></div><div class="q-s"></div></div>`;
+          b.querySelector('.q-t').textContent = it.title;
+          b.querySelector('.q-s').textContent = it.subtitle;
+          b.onclick = () => send({ cmd: 'queue_jump', index: it.index });
+          qEl.appendChild(b);
+        }
+      }
+    }
+
+    function connect() {
+      const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+      const url = `${proto}://${location.host}/ws${pin ? `?pin=${encodeURIComponent(pin)}` : ''}`;
+      ws = new WebSocket(url);
+      ws.onopen = () => {
+        document.getElementById('dot').classList.remove('off');
+        document.getElementById('status').textContent = 'Connected';
+        document.getElementById('pinModal').classList.remove('show');
+      };
+      ws.onmessage = ev => {
+        try { render(JSON.parse(ev.data)); } catch {}
+      };
+      ws.onclose = ev => {
+        document.getElementById('dot').classList.add('off');
+        if (ev.code === 4401 || ev.code === 1006) {
+          fetch('/api/now-playing').then(r => {
+            if (r.headers.get('x-glasstube-pin-required') === '1') {
+              document.getElementById('pinModal').classList.add('show');
+            }
+          }).catch(() => {});
+        }
+        document.getElementById('status').textContent = 'Reconnecting…';
+        setTimeout(connect, 1800);
+      };
+    }
+
+    document.getElementById('play').onclick = () => send({ cmd: 'toggle_play_pause' });
+    document.getElementById('next').onclick = () => send({ cmd: 'next_track' });
+    document.getElementById('prev').onclick = () => send({ cmd: 'prev_track' });
+    document.getElementById('mute').onclick = () => send({ cmd: 'toggle_mute' });
+
+    const seek = document.getElementById('seek');
+    seek.oninput = () => { scrubbing = true; };
+    seek.onchange = () => {
+      scrubbing = false;
+      if (lastSnap && lastSnap.duration_ms > 0) {
+        send({ cmd: 'seek_to_ms', position_ms: Math.round((seek.value / 1000) * lastSnap.duration_ms) });
+      }
+    };
+
+    const vol = document.getElementById('vol');
+    vol.oninput = () => { volDragging = true; send({ cmd: 'set_volume', volume: vol.value / 100 }); };
+    vol.onchange = () => { volDragging = false; };
+
+    document.getElementById('searchForm').onsubmit = e => {
+      e.preventDefault();
+      const q = document.getElementById('searchInput').value.trim();
+      if (!q) return;
+      send({ cmd: 'search_and_play', query: q });
+      document.getElementById('searchInput').value = '';
+    };
+
+    document.getElementById('pinSubmit').onclick = () => {
+      pin = document.getElementById('pinInput').value.trim();
+      localStorage.setItem('gt_pin', pin);
+      document.getElementById('pinModal').classList.remove('show');
+      connect();
+    };
+
+    connect();
+  </script>
+</body>
+</html>

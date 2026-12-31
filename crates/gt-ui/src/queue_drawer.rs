@@ -1,10 +1,10 @@
-use gt_core::{AppCommand, RepeatMode};
-use rust_glass::context::Order;
+use gt_core::{AppCommand, PlaybackStatus, RepeatMode};
+use rust_glass::context::{Cursor, Order};
 use rust_glass::prelude::*;
 
 use crate::GlassTubeApp;
 use crate::artwork::draw_artwork;
-use crate::media::{show_full_text_tooltip, truncate_str};
+use crate::media::{paint_live_eq_bars, show_full_text_tooltip, truncate_str};
 
 /// Renders the floating Liquid-Glass "Up Next" Queue, Radio Tuning Chips, and Sleep Timer drawer.
 pub fn show_queue_drawer(app: &mut GlassTubeApp, ctx: &mut Context, drawer_rect: Rect) {
@@ -25,7 +25,7 @@ pub fn show_queue_drawer(app: &mut GlassTubeApp, ctx: &mut Context, drawer_rect:
             });
             ui.space(6.0);
 
-            // Queue mode controls: Shuffle, Repeat, Autoplay, Clear
+            // Queue mode controls: Shuffle, Repeat, Auto-DJ Harmonic Sort
             ui.horizontal(|ui| {
                 let shuffle_clicked = if app.queue.shuffle {
                     ui.prominent_button("Shuffle").clicked()
@@ -43,6 +43,12 @@ pub fn show_queue_drawer(app: &mut GlassTubeApp, ctx: &mut Context, drawer_rect:
                 };
                 if repeat_clicked {
                     app.send_command(AppCommand::CycleRepeat);
+                }
+
+                let dj_r = ui.add(Button::new("Auto-DJ").icon(Icon::Flash).small().clear());
+                show_full_text_tooltip(ui, &dj_r, "Harmonic Camelot Key & BPM Auto-DJ Queue Sort");
+                if dj_r.clicked() {
+                    app.send_command(AppCommand::AutoDjSortQueue);
                 }
             });
 
@@ -119,6 +125,16 @@ pub fn show_queue_drawer(app: &mut GlassTubeApp, ctx: &mut Context, drawer_rect:
 
             let items = app.queue.items.clone();
             let current_idx = app.queue.current_index;
+            let is_playing = app.playback.status == PlaybackStatus::Playing;
+            let pointer = ui.ctx.input.pointer;
+            let mut drag_from = app.queue_drag_from.filter(|&i| i < items.len());
+            let mut next_hover = app.queue_drag_hover;
+
+            if drag_from.is_some() {
+                ui.ctx.cursor = Cursor::Grab;
+            }
+
+            let mut row_rects: Vec<(usize, Rect)> = Vec::with_capacity(items.len());
 
             ScrollArea::new()
                 .id("queue_items_scroll")
@@ -127,10 +143,57 @@ pub fn show_queue_drawer(app: &mut GlassTubeApp, ctx: &mut Context, drawer_rect:
                 .show(ui, |ui| {
                     for (idx, q_item) in items.iter().enumerate() {
                         let is_current = current_idx == Some(idx);
+                        let is_dragging_this = drag_from == Some(idx);
                         if idx > 0 {
                             ui.separator();
                         }
+
+                        // Highlight drop insertion line ABOVE this row when dragging upward
+                        let accent = ui.ctx.theme.accent;
+                        let show_drop_before =
+                            drag_from.is_some_and(|from| next_hover == Some(idx) && idx < from);
+                        let show_drop_after =
+                            drag_from.is_some_and(|from| next_hover == Some(idx) && idx > from);
+
+                        let row_w = ui.available_width();
+                        let mut row_rect = rect(0.0, 0.0, 0.0, 0.0);
                         ui.horizontal(|ui| {
+                            // Drag handle (6-dot tactile grip)
+                            let grip_r = ui.allocate_response(vec2(18.0, 38.0), Sense::Drag);
+                            row_rect =
+                                rect(grip_r.rect.min.x, grip_r.rect.min.y - 4.0, row_w, 56.0);
+                            let grip_hovered =
+                                grip_r.hovered || pointer.is_some_and(|p| grip_r.rect.contains(p));
+                            if grip_hovered || is_dragging_this {
+                                ui.ctx.cursor = Cursor::Grab;
+                            }
+                            if (grip_r.pressed || (grip_hovered && ui.ctx.input.pressed))
+                                && drag_from.is_none()
+                            {
+                                drag_from = Some(idx);
+                                next_hover = Some(idx);
+                            }
+                            {
+                                let dot_col = if is_dragging_this || grip_hovered {
+                                    accent
+                                } else {
+                                    ui.surface.secondary_color().alpha(0.65)
+                                };
+                                let cx = grip_r.rect.center().x;
+                                let cy = grip_r.rect.center().y;
+                                let mut p = ui.painter();
+                                for dy in [-6.0_f32, 0.0, 6.0] {
+                                    for dx in [-2.6_f32, 2.6] {
+                                        let dot = Rect::from_center_size(
+                                            vec2(cx + dx, cy + dy),
+                                            vec2(2.6, 2.6),
+                                        );
+                                        p.fill(dot, Corner::Capsule, dot_col);
+                                    }
+                                }
+                            }
+                            show_full_text_tooltip(ui, &grip_r, "Drag to reorder");
+
                             let art_r = draw_artwork(
                                 ui,
                                 &mut app.artwork,
@@ -140,16 +203,27 @@ pub fn show_queue_drawer(app: &mut GlassTubeApp, ctx: &mut Context, drawer_rect:
                                 8.0,
                                 false,
                             );
+                            if is_current {
+                                {
+                                    let mut p = ui.painter();
+                                    p.fill(art_r.rect, 8.0, Color::black(0.36));
+                                }
+                                paint_live_eq_bars(
+                                    ui,
+                                    art_r.rect.shrink(9.0),
+                                    is_playing,
+                                    app.viz_phase,
+                                    &app.viz_smoothed,
+                                    Color::WHITE,
+                                );
+                            }
                             if art_r.clicked() {
                                 app.send_command(AppCommand::QueueJump(idx));
                             }
                             ui.space(6.0);
 
-                            Fill::new().min(100.0).show(ui, |ui| {
-                                let mut title = truncate_str(&q_item.item.title, 22);
-                                if is_current {
-                                    title.insert_str(0, "▶ ");
-                                }
+                            Fill::new().min(96.0).show(ui, |ui| {
+                                let title = truncate_str(&q_item.item.title, 20);
                                 let title_r = if is_current {
                                     ui.prominent_button(&title)
                                 } else {
@@ -159,7 +233,7 @@ pub fn show_queue_drawer(app: &mut GlassTubeApp, ctx: &mut Context, drawer_rect:
                                 if title_r.clicked() {
                                     app.send_command(AppCommand::QueueJump(idx));
                                 }
-                                let sub_r = ui.caption(&truncate_str(&q_item.item.subtitle, 24));
+                                let sub_r = ui.caption(&truncate_str(&q_item.item.subtitle, 22));
                                 show_full_text_tooltip(ui, &sub_r, &q_item.item.subtitle);
                             });
 
@@ -173,8 +247,83 @@ pub fn show_queue_drawer(app: &mut GlassTubeApp, ctx: &mut Context, drawer_rect:
                                 app.send_command(AppCommand::QueueRemove(q_item.queue_id));
                             }
                         });
+
+                        let r = row_rect;
+                        row_rects.push((idx, r));
+
+                        // Visual feedback while dragging this item or hovering drop boundary
+                        if is_dragging_this {
+                            let mut p = ui.painter();
+                            p.fill(r, Corner::Radius(10.0), accent.alpha(0.16));
+                            p.stroke(r, Corner::Radius(10.0), 1.4, accent.alpha(0.75));
+                        }
+                        if show_drop_before {
+                            let y = r.min.y - 1.5;
+                            let mut p = ui.painter();
+                            p.line(vec2(r.min.x + 6.0, y), vec2(r.max.x - 6.0, y), 2.5, accent);
+                            p.fill(
+                                Rect::from_center_size(vec2(r.min.x + 6.0, y), vec2(6.0, 6.0)),
+                                Corner::Capsule,
+                                accent,
+                            );
+                        } else if show_drop_after {
+                            let y = r.max.y + 1.5;
+                            let mut p = ui.painter();
+                            p.line(vec2(r.min.x + 6.0, y), vec2(r.max.x - 6.0, y), 2.5, accent);
+                            p.fill(
+                                Rect::from_center_size(vec2(r.min.x + 6.0, y), vec2(6.0, 6.0)),
+                                Corner::Capsule,
+                                accent,
+                            );
+                        }
+
+                        // Right-click opens Liquid Glass context menu for this queued item
+                        if ui.ctx.input.secondary_clicked
+                            && let Some(pos) = pointer
+                            && r.contains(pos)
+                        {
+                            app.open_context_menu(q_item.item.clone(), pos, Some(q_item.queue_id));
+                        }
                     }
                 });
+
+            // Update active drag target from pointer Y and commit reorder on release
+            if let Some(from_idx) = drag_from {
+                if let Some(pos) = pointer
+                    && !row_rects.is_empty()
+                {
+                    let mut best = from_idx;
+                    let mut best_dist = f32::MAX;
+                    for &(idx, r) in &row_rects {
+                        let d = (pos.y - r.center().y).abs();
+                        if d < best_dist {
+                            best_dist = d;
+                            best = idx;
+                        }
+                    }
+                    next_hover = Some(best);
+                }
+
+                if !ui.ctx.input.down {
+                    if let Some(to_idx) = next_hover
+                        && to_idx != from_idx
+                        && to_idx < items.len()
+                    {
+                        app.send_command(AppCommand::QueueMove {
+                            from: from_idx,
+                            to: to_idx,
+                        });
+                    }
+                    app.queue_drag_from = None;
+                    app.queue_drag_hover = None;
+                } else {
+                    app.queue_drag_from = Some(from_idx);
+                    app.queue_drag_hover = next_hover;
+                }
+            } else {
+                app.queue_drag_from = None;
+                app.queue_drag_hover = None;
+            }
         });
 }
 

@@ -271,12 +271,23 @@ async fn generate_six_readme_screenshots() {
         let t = i as f32 / 63.0 * std::f32::consts::TAU * 2.0;
         *w = (t.sin() * 0.6 + (t * 2.5).cos() * 0.25).clamp(-0.95, 0.95);
     }
+    let mut bands_64 = [0.0_f32; 64];
+    for (i, b) in bands_64.iter_mut().enumerate() {
+        *b = bands[i / 2];
+    }
     app.audio_telemetry = AudioTelemetry {
         bands,
+        bands_64,
         waveform,
         rms_left: 0.56,
         rms_right: 0.52,
         peak_energy: 0.78,
+        bass: 0.72,
+        mids: 0.58,
+        treble: 0.44,
+        beat_energy: 0.68,
+        estimated_bpm: 124.0,
+        ..Default::default()
     };
     app.viz_smoothed = bands;
     app.viz_peaks = bands.map(|v| (v + 0.08).min(0.98));
@@ -451,4 +462,500 @@ async fn generate_six_readme_screenshots() {
 
     // Ensure MediaKind is used so no unused warnings if needed.
     let _ = MediaKind::Song;
+}
+
+#[test]
+#[ignore = "captures 3 live GPU visualizer screenshots for visual inspection"]
+fn capture_visualizer_previews() {
+    use std::path::Path;
+
+    use gt_core::{DynamicPalette, MediaItem};
+
+    let out_dir = PathBuf::from(std::env::var("GT_VIZ_OUT_DIR").unwrap_or_else(|_| {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../docs/screenshots")
+            .to_string_lossy()
+            .into_owned()
+    }));
+    std::fs::create_dir_all(&out_dir).expect("create output dir");
+
+    let (cmd_tx, _cmd_rx) = mpsc::channel();
+    let (_ev_tx, ev_rx) = mpsc::channel();
+    let waker: SharedWaker = Arc::new(Mutex::new(None));
+
+    let cfg = AppConfig {
+        dynamic_artwork_colors: true,
+        glass_tint: 0.28,
+        ..Default::default()
+    };
+
+    let mut app = GlassTubeApp::new(cfg, None, AuthStatus::GuestPreview, cmd_tx, ev_rx, waker);
+    app.window_chrome = gt_platform::WindowChromeHandle::headless_custom_titlebar();
+    app.active_track = Some(MediaItem {
+        kind: MediaKind::Song,
+        title: "Midnight City (Studio Master)".into(),
+        subtitle: "M83 • Hurry Up, We're Dreaming".into(),
+        video_id: Some("dX3k_QDnzHE".into()),
+        duration_text: Some("4:03".into()),
+        ..Default::default()
+    });
+    app.playback.status = PlaybackStatus::Playing;
+    app.playback.duration_ms = 243_000;
+    app.playback.position_ms = 86_000;
+    app.active_palette = Some(DynamicPalette {
+        primary: [0.95, 0.24, 0.66],
+        secondary: [0.22, 0.68, 0.98],
+    });
+
+    let mut host = Headless::new(1440, 900, 1.0).expect("headless GPU host");
+    println!("Headless Visualizer GPU: {}", host.describe());
+    app.setup(&mut host.ctx);
+    app.navigate_to(NavSection::Visualizer);
+
+    let step_musical_frames =
+        |host: &mut Headless, app: &mut GlassTubeApp, frames: usize, t0: f32| {
+            for i in 0..frames {
+                let t = t0 + i as f32 * 0.045;
+                let mut bands_64 = [0.0f32; 64];
+                let mut bands = [0.0f32; 32];
+                let mut waveform = [0.0f32; 64];
+                let beat = (t * 2.1).sin().max(0.0).powi(3);
+                for b in 0..64 {
+                    let f = b as f32 / 64.0;
+                    let low_bump = (1.0 - f).powf(1.8) * (0.55 + 0.40 * beat);
+                    let harmonic = 0.26 * (f * 14.0 - t * 2.4).sin().abs()
+                        + 0.18 * (f * 27.0 + t * 1.7).cos().abs();
+                    bands_64[b] = (low_bump + harmonic).clamp(0.08, 0.98);
+                    if b < 32 {
+                        bands[b] = bands_64[b];
+                    }
+                    waveform[b] = (f * std::f32::consts::TAU * 2.0 + t * 3.0).sin() * 0.62
+                        + (f * std::f32::consts::TAU * 5.0 - t * 4.5).cos() * 0.26 * (0.5 + beat);
+                }
+                app.audio_telemetry = AudioTelemetry {
+                    bands,
+                    bands_64,
+                    waveform,
+                    rms_left: 0.64,
+                    rms_right: 0.61,
+                    peak_energy: 0.86,
+                    bass: 0.72 + 0.24 * beat,
+                    mids: 0.60,
+                    treble: 0.52,
+                    beat_energy: 0.35 + 0.60 * beat,
+                    estimated_bpm: 124.0,
+                    ..Default::default()
+                };
+                host.step(app, 1.0 / 60.0, &[]);
+            }
+        };
+
+    let write_png = |host: &Headless, path: &Path| {
+        let pixels = host.pixels();
+        let img = image::RgbaImage::from_raw(1440, 900, pixels).expect("rgba buffer");
+        img.save(path).expect("save png");
+        println!("Saved {}", path.display());
+    };
+
+    // Shot 1: Feedback Dream — 3-Pane Visualizer Studio (Presets + Live WGSL Vortex + Controls)
+    app.visualizer_studio
+        .ensure_engine("feedback_dream")
+        .select_preset_by_id("feedback_dream");
+    app.set_visualizer_fullscreen(false);
+    step_musical_frames(&mut host, &mut app, 45, 0.0);
+    write_png(&host, &out_dir.join("viz-01-feedback-dream-studio.png"));
+
+    // Shot 2: Smashing Acid Fractals — True Full-Screen Cinema Mode with Auto-Hiding Glass HUD
+    app.visualizer_studio
+        .ensure_engine("smashing_acid_fractals")
+        .select_preset_by_id("smashing_acid_fractals");
+    app.set_visualizer_fullscreen(true);
+    app.visualizer_studio.hud_idle_secs = 0.2;
+    step_musical_frames(&mut host, &mut app, 45, 2.5);
+    app.visualizer_studio.hud_idle_secs = 0.2;
+    host.step(&mut app, 1.0 / 60.0, &[]);
+    write_png(&host, &out_dir.join("viz-02-acid-fractals-cinema.png"));
+
+    // Shot 3: Vector Echoes — 3-Pane Visualizer Studio (3D Neon Waveform Depth Corridor)
+    app.set_visualizer_fullscreen(false);
+    app.visualizer_studio
+        .ensure_engine("vector_echoes")
+        .select_preset_by_id("vector_echoes");
+    step_musical_frames(&mut host, &mut app, 45, 5.0);
+    write_png(&host, &out_dir.join("viz-03-vector-echoes-studio.png"));
+}
+
+#[tokio::test]
+#[ignore = "captures live GPU screenshots showcasing all v0.2.0 features into docs/screenshots/"]
+async fn capture_v02_feature_screenshots() {
+    use gt_core::{
+        DynamicPalette, GlassThemePreset, ImportMatchRow, ImportPreviewState, MediaItem,
+        RemoteServerStatus, Shelf, ShelfLayout,
+    };
+
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..");
+    let out_dir = repo_root.join("docs").join("screenshots");
+    std::fs::create_dir_all(&out_dir).expect("create docs/screenshots");
+
+    let http = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .build()
+        .expect("http client");
+    let api = InnerTubeClient::new(http.clone(), None);
+    let art_cache = Arc::new(ArtworkCache::new(
+        http.clone(),
+        std::env::temp_dir().join("glasstube_shot_art_v02"),
+    ));
+
+    // Fetch real public album artwork & songs so every card/track uses crisp genuine cover art.
+    let search_albums = api
+        .search(
+            "Daft Punk Random Access Memories",
+            SearchFilter::Albums,
+            None,
+        )
+        .await
+        .ok();
+    let album_browse_id = search_albums.as_ref().and_then(|s| {
+        s.shelves
+            .iter()
+            .flat_map(|sh| sh.items.iter())
+            .find_map(|i| {
+                i.browse_id
+                    .as_ref()
+                    .filter(|b| b.starts_with("MPREb_"))
+                    .cloned()
+            })
+    });
+    let album_detail = if let Some(bid) = album_browse_id {
+        api.browse_detail(&bid, None, None).await.ok()
+    } else {
+        None
+    };
+
+    let hero_track = album_detail
+        .as_ref()
+        .and_then(|d| d.tracks.get(2).or_else(|| d.tracks.first()).cloned())
+        .unwrap_or_else(|| MediaItem {
+            kind: MediaKind::Song,
+            title: "Giorgio by Moroder".into(),
+            subtitle: "Daft Punk • Random Access Memories".into(),
+            video_id: Some("zhl-Cs1-sG4".into()),
+            duration_text: Some("9:04".into()),
+            ..Default::default()
+        });
+
+    let mut art_urls: HashSet<String> = HashSet::new();
+    if let Some(u) = &hero_track.thumbnail_url {
+        art_urls.insert(u.clone());
+    }
+    if let Some(detail) = &album_detail {
+        if let Some(u) = &detail.header.thumbnail_url {
+            art_urls.insert(u.clone());
+        }
+        for t in detail.tracks.iter().take(12) {
+            if let Some(u) = &t.thumbnail_url {
+                art_urls.insert(u.clone());
+            }
+        }
+    }
+    let mut payloads = Vec::new();
+    for u in art_urls {
+        if let Ok(p) = art_cache.fetch(&u, 512).await {
+            payloads.push(p);
+        }
+    }
+
+    let mut host = Headless::new(WIDTH, HEIGHT, 1.0).expect("GPU headless renderer");
+    println!("Rendering v0.2.0 screenshots on {}", host.describe());
+
+    let (cmd_tx, _cmd_rx) = mpsc::channel::<AppCommand>();
+    let (ev_tx, ev_rx) = mpsc::channel::<AppEvent>();
+    let waker: SharedWaker = Arc::new(Mutex::new(None));
+
+    let demo_auth = AuthStatus::SignedIn {
+        active_account: Some(AccountProfile {
+            name: "GlassTube Listener".into(),
+            handle: Some("@glasstube".into()),
+            email: None,
+            avatar_url: None,
+            auth_user: "0".into(),
+            page_id: None,
+            is_brand_account: false,
+            is_selected: true,
+        }),
+        accounts: Vec::new(),
+        keyring_backend: "Windows Credential Manager".into(),
+    };
+
+    let cfg = AppConfig {
+        glass_theme: GlassThemePreset::FrostedObsidian,
+        dynamic_artwork_colors: true,
+        close_to_tray: true,
+        remote_enabled: true,
+        remote_port: 17990,
+        remote_pin: "4242".into(),
+        ..Default::default()
+    };
+
+    let mut app = GlassTubeApp::new(cfg, None, demo_auth, cmd_tx, ev_rx, waker);
+    app.window_chrome = WindowChromeHandle::headless_custom_titlebar();
+    app.setup(&mut host.ctx);
+
+    for p in payloads {
+        ev_tx.send(AppEvent::ArtworkLoaded(p)).unwrap();
+    }
+
+    app.active_track = Some(hero_track.clone());
+    app.playback = PlaybackSnapshot {
+        status: PlaybackStatus::Playing,
+        position_ms: 94_000,
+        duration_ms: 256_000,
+        muted: false,
+        ab_loop_start_ms: Some(64_000),
+        ab_loop_end_ms: Some(152_000),
+        output_device: Some("Sennheiser HD 660S2 (WASAPI)".into()),
+        signal_path: SignalPathInfo {
+            codec: "FLAC".into(),
+            sample_rate_hz: 96_000,
+            bit_depth: Some(24),
+            bitrate_kbps: Some(2840),
+            bit_perfect_intact: false,
+            source_label: "Local Hi-Res Match".into(),
+        },
+        ..Default::default()
+    };
+    app.selected_output_device = Some("Sennheiser HD 660S2 (WASAPI)".into());
+    app.output_devices = vec![
+        "Sennheiser HD 660S2 (WASAPI)".into(),
+        "AirPods Pro 2".into(),
+        "Studio Monitors".into(),
+    ];
+    app.mini_player_open = true;
+    app.desktop_lyrics_open = true;
+    app.remote_status = RemoteServerStatus {
+        running: true,
+        remote_url: "http://192.168.1.42:17990".into(),
+        obs_overlay_url: "http://192.168.1.42:17990/overlay".into(),
+        api_url: "http://192.168.1.42:17990/api/now-playing".into(),
+        pin_required: true,
+        error: None,
+    };
+
+    let queue_tracks: Vec<MediaItem> = album_detail
+        .as_ref()
+        .map(|d| d.tracks.iter().take(8).cloned().collect())
+        .unwrap_or_else(|| vec![hero_track.clone()]);
+    app.queue.items = queue_tracks
+        .iter()
+        .enumerate()
+        .map(|(i, item)| QueueItem {
+            queue_id: i as u64 + 1,
+            item: item.clone(),
+        })
+        .collect();
+    app.queue.current_index = Some(2.min(app.queue.items.len().saturating_sub(1)));
+
+    // Musical FFT telemetry for Visualizer Studio & Live EQ indicators.
+    let make_telemetry = |t: f32| {
+        let mut bands_64 = [0.0f32; 64];
+        let mut bands = [0.0f32; 32];
+        let mut waveform = [0.0f32; 64];
+        let beat = (t * 2.1).sin().max(0.0).powi(3);
+        for b in 0..64 {
+            let f = b as f32 / 64.0;
+            let low_bump = (1.0 - f).powf(1.8) * (0.55 + 0.40 * beat);
+            let harmonic =
+                0.26 * (f * 14.0 - t * 2.4).sin().abs() + 0.18 * (f * 27.0 + t * 1.7).cos().abs();
+            bands_64[b] = (low_bump + harmonic).clamp(0.08, 0.98);
+            if b < 32 {
+                bands[b] = bands_64[b];
+            }
+            waveform[b] = (f * std::f32::consts::TAU * 2.0 + t * 3.0).sin() * 0.62
+                + (f * std::f32::consts::TAU * 5.0 - t * 4.5).cos() * 0.26 * (0.5 + beat);
+        }
+        AudioTelemetry {
+            bands,
+            bands_64,
+            waveform,
+            rms_left: 0.64,
+            rms_right: 0.61,
+            peak_energy: 0.86,
+            bass: 0.72 + 0.24 * beat,
+            mids: 0.60,
+            treble: 0.52,
+            beat_energy: 0.35 + 0.60 * beat,
+            estimated_bpm: 124.0,
+            ..Default::default()
+        }
+    };
+    app.audio_telemetry = make_telemetry(1.2);
+    app.active_palette = Some(DynamicPalette {
+        primary: [0.95, 0.24, 0.66],
+        secondary: [0.22, 0.68, 0.98],
+    });
+
+    // Shot 07: Visualizer Studio — 3-pane Feedback Dream
+    app.navigate_to(NavSection::Visualizer);
+    app.visualizer_studio
+        .ensure_engine("feedback_dream")
+        .select_preset_by_id("feedback_dream");
+    app.set_visualizer_fullscreen(false);
+    for i in 0..45 {
+        app.audio_telemetry = make_telemetry(i as f32 * 0.045);
+        host.step(&mut app, 1.0 / 60.0, &[]);
+    }
+    let pixels = host.pixels();
+    image::RgbaImage::from_raw(WIDTH, HEIGHT, pixels)
+        .unwrap()
+        .save(out_dir.join("07-visualizer-studio.png"))
+        .unwrap();
+    println!("Saved 07-visualizer-studio.png");
+
+    // Shot 08: Visualizer Cinema Mode — Full-Screen Smashing Acid Fractals with Glass HUD
+    app.visualizer_studio
+        .ensure_engine("smashing_acid_fractals")
+        .select_preset_by_id("smashing_acid_fractals");
+    app.set_visualizer_fullscreen(true);
+    app.visualizer_studio.hud_idle_secs = 0.2;
+    for i in 0..45 {
+        app.audio_telemetry = make_telemetry(2.5 + i as f32 * 0.045);
+        host.step(&mut app, 1.0 / 60.0, &[]);
+    }
+    app.visualizer_studio.hud_idle_secs = 0.2;
+    host.step(&mut app, 1.0 / 60.0, &[]);
+    let pixels = host.pixels();
+    image::RgbaImage::from_raw(WIDTH, HEIGHT, pixels)
+        .unwrap()
+        .save(out_dir.join("08-visualizer-cinema.png"))
+        .unwrap();
+    println!("Saved 08-visualizer-cinema.png");
+
+    // Exit fullscreen for desktop UI screenshots
+    app.set_visualizer_fullscreen(false);
+
+    // Shot 09: Sound Lab v0.2 (Per-Device AutoEq, WSOLA Speed/Pitch, Skip Silence, A-B Loop, Auto-DJ Queue)
+    app.sound_lab.eq_enabled = true;
+    app.sound_lab.graphic_10_gains = [2.8, 2.2, 0.9, -0.4, 0.3, 1.4, 2.1, 2.5, 1.7, 1.2];
+    app.sound_lab.speed = 1.25;
+    app.sound_lab.preserve_pitch = true;
+    app.sound_lab.pitch_semitones = 2.0;
+    app.sound_lab.skip_silence = true;
+    app.track_analysis = Some(TrackAnalysis {
+        bpm: Some(124.0),
+        musical_key: Some("A Minor".into()),
+        camelot_key: Some("8A".into()),
+        energy: 0.82,
+    });
+    app.show_queue = true;
+    app.navigate_to(NavSection::SoundLab);
+    save_shot(&mut host, &mut app, &out_dir.join("09-sound-lab-v02.png"));
+
+    // Shot 10: Library — Spotify / Apple Music Playlist Importer Match Preview
+    app.show_queue = false;
+    app.navigate_to(NavSection::Library);
+    app.library_loading = false;
+    app.library_feeds.insert(
+        gt_core::LibraryTab::Playlists,
+        gt_core::FeedPage {
+            chips: Vec::new(),
+            shelves: vec![Shelf {
+                title: "Your Playlists".into(),
+                strapline: None,
+                layout: ShelfLayout::Carousel,
+                items: queue_tracks.iter().take(4).cloned().collect(),
+                more_browse_id: None,
+                more_browse_params: None,
+            }],
+            continuation: None,
+        },
+    );
+    app.show_playlist_importer = true;
+    app.import_input_buf = "https://open.spotify.com/playlist/37i9dQZF1DXdLEN7aqioXM".into();
+    app.import_preview = Some(ImportPreviewState {
+        playlist_title: "Late Night Synthwave & French House".into(),
+        source_label: "Spotify".into(),
+        rows: vec![
+            ImportMatchRow {
+                source_title: "Giorgio by Moroder".into(),
+                source_artist: "Daft Punk".into(),
+                matched: Some(hero_track.clone()),
+                confidence: 0.99,
+                selected: true,
+            },
+            ImportMatchRow {
+                source_title: "Midnight City".into(),
+                source_artist: "M83".into(),
+                matched: Some(MediaItem {
+                    kind: MediaKind::Song,
+                    title: "Midnight City".into(),
+                    subtitle: "M83 • Hurry Up, We're Dreaming".into(),
+                    video_id: Some("dX3k_QDnzHE".into()),
+                    ..Default::default()
+                }),
+                confidence: 0.97,
+                selected: true,
+            },
+            ImportMatchRow {
+                source_title: "Resonance".into(),
+                source_artist: "HOME".into(),
+                matched: Some(MediaItem {
+                    kind: MediaKind::Song,
+                    title: "Resonance".into(),
+                    subtitle: "HOME • Odyssey".into(),
+                    video_id: Some("8GW6sLrK40k".into()),
+                    ..Default::default()
+                }),
+                confidence: 0.95,
+                selected: true,
+            },
+            ImportMatchRow {
+                source_title: "Nightcall".into(),
+                source_artist: "Kavinsky".into(),
+                matched: Some(MediaItem {
+                    kind: MediaKind::Song,
+                    title: "Nightcall".into(),
+                    subtitle: "Kavinsky • OutRun".into(),
+                    video_id: Some("MV_3Dpw-BRY".into()),
+                    ..Default::default()
+                }),
+                confidence: 0.98,
+                selected: true,
+            },
+        ],
+    });
+    app.release_radar_shelf = Some(Shelf {
+        title: "New Releases from Your Artists".into(),
+        strapline: Some("RELEASE RADAR".into()),
+        layout: ShelfLayout::Carousel,
+        items: queue_tracks.into_iter().take(6).collect(),
+        more_browse_id: None,
+        more_browse_params: None,
+    });
+    save_shot(
+        &mut host,
+        &mut app,
+        &out_dir.join("10-playlist-importer.png"),
+    );
+
+    // Shot 11: Settings — Desktop Companions, System Tray & Scannable Phone LAN Remote QR Code + OBS Overlay
+    app.show_playlist_importer = false;
+    app.navigate_to(NavSection::Settings);
+    host.step(&mut app, 1.0 / 60.0, &[]);
+    // Scroll down so Desktop Companions + Phone LAN Remote QR Code + OBS Overlay cards fill the viewport cleanly!
+    host.step(
+        &mut app,
+        1.0 / 60.0,
+        &[
+            rust_glass::input::Event::PointerMoved(rust_glass::vec2(720.0, 450.0)),
+            rust_glass::input::Event::Scroll(rust_glass::vec2(0.0, -1160.0)),
+        ],
+    );
+    save_shot(
+        &mut host,
+        &mut app,
+        &out_dir.join("11-companions-remote-qr.png"),
+    );
 }

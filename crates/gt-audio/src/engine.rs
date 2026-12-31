@@ -8,7 +8,7 @@ use gt_core::{
     AudioTelemetry, AutoMixMode, BitPerfectStatus, PlaybackSnapshot, PlaybackStatus,
     ResolvedStream, SignalPathInfo, SoundLabState, TrackAnalysis, TrackOverride,
 };
-use gt_dsp::{AutoMixBlender, DspChain, analyze_pcm_stereo};
+use gt_dsp::{AutoMixBlender, DspChain, SilenceSkipper, TimePitchProcessor, analyze_pcm_stereo};
 use gt_output::{AudioOutput, SharedOutputControls, open_output_with_mode};
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::{CODEC_TYPE_NULL, Decoder, DecoderOptions};
@@ -45,6 +45,11 @@ pub enum EngineCommand {
     UpdateSoundLab(SoundLabState),
     /// Updates per-track overrides (trim, volume offset, speed/reverb) live.
     UpdateTrackOverride(Option<TrackOverride>),
+    /// Sets or clears A–B section loop markers (ms) on the active track.
+    SetAbLoop {
+        start_ms: Option<u64>,
+        end_ms: Option<u64>,
+    },
     Shutdown,
 }
 
@@ -338,6 +343,20 @@ fn effective_sound_state(global: &SoundLabState, ov: Option<&TrackOverride>) -> 
     s
 }
 
+fn uses_wsola_time_pitch(eff: &SoundLabState, bit_perfect_intact: bool) -> bool {
+    !bit_perfect_intact
+        && ((eff.preserve_pitch && (eff.speed - 1.0).abs() > 0.005)
+            || eff.pitch_semitones.abs() > 0.05)
+}
+
+fn resampler_speed_for(eff: &SoundLabState, bit_perfect_intact: bool) -> f32 {
+    if bit_perfect_intact || uses_wsola_time_pitch(eff, bit_perfect_intact) {
+        1.0
+    } else {
+        eff.speed
+    }
+}
+
 fn run_audio_thread(
     http: reqwest::Client,
     rt: Handle,
@@ -351,8 +370,12 @@ fn run_audio_thread(
     let mut active: Option<ActiveTrack> = None;
     let mut preloaded: Option<ActiveTrack> = None;
     let mut active_override: Option<TrackOverride> = None;
+    let mut ab_loop: (Option<u64>, Option<u64>) = (None, None);
 
     let mut dsp = DspChain::new(48_000, sound_lab.clone());
+    let mut time_pitch = TimePitchProcessor::new(48_000);
+    let mut silence_skipper = SilenceSkipper::new(48_000);
+    let mut dsp_scratch: Vec<f32> = Vec::with_capacity(8192);
     let mut automix_blender: Option<AutoMixBlender> = None;
     let mut automix_incoming_buf: Vec<f32> = Vec::with_capacity(8192);
     let mut automix_incoming_cursor: usize = 0;
@@ -393,7 +416,24 @@ fn run_audio_thread(
 
                 EngineCommand::SetMuted(m) => {
                     controls.set_muted(m);
-                    emit_snapshot(&event_tx, active.as_ref(), output.as_ref(), &controls);
+                    emit_snapshot(
+                        &event_tx,
+                        active.as_ref(),
+                        output.as_ref(),
+                        &controls,
+                        ab_loop,
+                    );
+                }
+
+                EngineCommand::SetAbLoop { start_ms, end_ms } => {
+                    ab_loop = (start_ms, end_ms);
+                    emit_snapshot(
+                        &event_tx,
+                        active.as_ref(),
+                        output.as_ref(),
+                        &controls,
+                        ab_loop,
+                    );
                 }
 
                 EngineCommand::UpdateSoundLab(mut next_state) => {
@@ -417,12 +457,12 @@ fn run_audio_thread(
                             let intact = new_out.bit_perfect_status.intact;
                             dsp.set_sample_rate(new_sr);
                             dsp.set_bypass(intact);
+                            time_pitch.set_sample_rate(new_sr);
+                            silence_skipper.set_sample_rate(new_sr);
                             if let Some(track) = active.as_mut() {
                                 track.resampler =
                                     StereoCubicResampler::new(track.source_sr, new_sr);
-                                track
-                                    .resampler
-                                    .set_speed(if intact { 1.0 } else { eff.speed });
+                                track.resampler.set_speed(resampler_speed_for(&eff, intact));
                             }
                             output = Some(new_out);
                         }
@@ -430,12 +470,25 @@ fn run_audio_thread(
                         let intact = output.as_ref().is_some_and(|o| o.bit_perfect_status.intact);
                         dsp.set_bypass(intact);
                         if let Some(track) = active.as_mut() {
-                            track
-                                .resampler
-                                .set_speed(if intact { 1.0 } else { eff.speed });
+                            track.resampler.set_speed(resampler_speed_for(&eff, intact));
                         }
                     }
-                    emit_snapshot(&event_tx, active.as_ref(), output.as_ref(), &controls);
+                    let intact = output.as_ref().is_some_and(|o| o.bit_perfect_status.intact);
+                    if uses_wsola_time_pitch(&eff, intact) {
+                        time_pitch.set_params(eff.speed, eff.pitch_semitones);
+                    } else {
+                        time_pitch.set_params(1.0, 0.0);
+                        time_pitch.reset();
+                    }
+                    silence_skipper
+                        .configure(!intact && eff.skip_silence, eff.skip_silence_threshold_db);
+                    emit_snapshot(
+                        &event_tx,
+                        active.as_ref(),
+                        output.as_ref(),
+                        &controls,
+                        ab_loop,
+                    );
                 }
 
                 EngineCommand::UpdateTrackOverride(ov) => {
@@ -450,9 +503,13 @@ fn run_audio_thread(
                     );
                     let intact = output.as_ref().is_some_and(|o| o.bit_perfect_status.intact);
                     if let Some(track) = active.as_mut() {
-                        track
-                            .resampler
-                            .set_speed(if intact { 1.0 } else { eff.speed });
+                        track.resampler.set_speed(resampler_speed_for(&eff, intact));
+                    }
+                    if uses_wsola_time_pitch(&eff, intact) {
+                        time_pitch.set_params(eff.speed, eff.pitch_semitones);
+                    } else {
+                        time_pitch.set_params(1.0, 0.0);
+                        time_pitch.reset();
                     }
                 }
 
@@ -472,15 +529,21 @@ fn run_audio_thread(
                             let intact = new_out.bit_perfect_status.intact;
                             dsp.set_sample_rate(new_sr);
                             dsp.set_bypass(intact);
+                            time_pitch.set_sample_rate(new_sr);
+                            silence_skipper.set_sample_rate(new_sr);
                             if let Some(track) = active.as_mut() {
                                 track.resampler =
                                     StereoCubicResampler::new(track.source_sr, new_sr);
-                                track
-                                    .resampler
-                                    .set_speed(if intact { 1.0 } else { eff.speed });
+                                track.resampler.set_speed(resampler_speed_for(&eff, intact));
                             }
                             output = Some(new_out);
-                            emit_snapshot(&event_tx, active.as_ref(), output.as_ref(), &controls);
+                            emit_snapshot(
+                                &event_tx,
+                                active.as_ref(),
+                                output.as_ref(),
+                                &controls,
+                                ab_loop,
+                            );
                         }
                         Err(err) => {
                             warn!("failed switching audio output device: {err}");
@@ -503,6 +566,9 @@ fn run_audio_thread(
                     pending_samples.clear();
                     pending_cursor = 0;
                     active_override = override_data;
+                    ab_loop = (None, None);
+                    time_pitch.reset();
+                    silence_skipper.reset();
 
                     let eff = effective_sound_state(&sound_lab, active_override.as_ref());
                     dsp.update_state(eff.clone());
@@ -532,6 +598,8 @@ fn run_audio_thread(
                             Ok(o) => {
                                 dsp.set_sample_rate(o.sample_rate_hz);
                                 dsp.set_bypass(o.bit_perfect_status.intact);
+                                time_pitch.set_sample_rate(o.sample_rate_hz);
+                                silence_skipper.set_sample_rate(o.sample_rate_hz);
                                 output = Some(o);
                             }
                             Err(err) => {
@@ -545,6 +613,13 @@ fn run_audio_thread(
                     let out_sr = output.as_ref().map(|o| o.sample_rate_hz).unwrap_or(48_000);
                     let intact = output.as_ref().is_some_and(|o| o.bit_perfect_status.intact);
                     dsp.set_bypass(intact);
+                    if uses_wsola_time_pitch(&eff, intact) {
+                        time_pitch.set_params(eff.speed, eff.pitch_semitones);
+                    } else {
+                        time_pitch.set_params(1.0, 0.0);
+                    }
+                    silence_skipper
+                        .configure(!intact && eff.skip_silence, eff.skip_silence_threshold_db);
 
                     controls.set_paused(false);
                     controls.set_loudness_gain(stream.loudness_gain());
@@ -571,9 +646,11 @@ fn run_audio_thread(
                             bitrate_kbps: Some(stream.bitrate_bps / 1000),
                             bit_perfect_intact: intact,
                         },
+                        ab_loop_start_ms: None,
+                        ab_loop_end_ms: None,
                     }));
 
-                    let speed = if intact { 1.0 } else { eff.speed };
+                    let speed = resampler_speed_for(&eff, intact);
                     match ActiveTrack::open_stream(&http, &rt, stream, out_sr, speed) {
                         Ok(mut track) => {
                             if let Some(trim_start) = active_override
@@ -591,7 +668,13 @@ fn run_audio_thread(
                                 "started streaming audio playback"
                             );
                             active = Some(track);
-                            emit_snapshot(&event_tx, active.as_ref(), output.as_ref(), &controls);
+                            emit_snapshot(
+                                &event_tx,
+                                active.as_ref(),
+                                output.as_ref(),
+                                &controls,
+                                ab_loop,
+                            );
                         }
                         Err(err) => {
                             error!("failed opening audio stream: {err:#}");
@@ -627,12 +710,24 @@ fn run_audio_thread(
 
                 EngineCommand::Pause => {
                     controls.set_paused(true);
-                    emit_snapshot(&event_tx, active.as_ref(), output.as_ref(), &controls);
+                    emit_snapshot(
+                        &event_tx,
+                        active.as_ref(),
+                        output.as_ref(),
+                        &controls,
+                        ab_loop,
+                    );
                 }
 
                 EngineCommand::Resume => {
                     controls.set_paused(false);
-                    emit_snapshot(&event_tx, active.as_ref(), output.as_ref(), &controls);
+                    emit_snapshot(
+                        &event_tx,
+                        active.as_ref(),
+                        output.as_ref(),
+                        &controls,
+                        ab_loop,
+                    );
                 }
 
                 EngineCommand::Stop => {
@@ -641,10 +736,13 @@ fn run_audio_thread(
                     }
                     preloaded = None;
                     automix_blender = None;
+                    ab_loop = (None, None);
                     pending_samples.clear();
                     pending_cursor = 0;
+                    time_pitch.reset();
+                    silence_skipper.reset();
                     controls.set_paused(true);
-                    emit_snapshot(&event_tx, None, output.as_ref(), &controls);
+                    emit_snapshot(&event_tx, None, output.as_ref(), &controls, ab_loop);
                 }
 
                 EngineCommand::SeekMs(target_ms) => {
@@ -653,7 +751,9 @@ fn run_audio_thread(
                         pending_samples.clear();
                         pending_cursor = 0;
                         dsp.reset_buffers();
-                        emit_snapshot(&event_tx, Some(track), output.as_ref(), &controls);
+                        time_pitch.reset();
+                        silence_skipper.reset();
+                        emit_snapshot(&event_tx, Some(track), output.as_ref(), &controls, ab_loop);
                     }
                 }
             }
@@ -685,13 +785,38 @@ fn run_audio_thread(
         if pending_cursor < pending_samples.len() {
             if last_snapshot.elapsed() >= Duration::from_millis(200) {
                 last_snapshot = Instant::now();
-                emit_snapshot(&event_tx, active.as_ref(), output.as_ref(), &controls);
+                emit_snapshot(
+                    &event_tx,
+                    active.as_ref(),
+                    output.as_ref(),
+                    &controls,
+                    ab_loop,
+                );
             }
             continue;
         }
 
         pending_samples.clear();
         pending_cursor = 0;
+
+        // Enforce A–B section loop cleanly before trim/EOF handling!
+        if let (Some(a_ms), Some(b_ms)) = ab_loop
+            && b_ms > a_ms.saturating_add(250)
+            && track.position_ms >= b_ms
+        {
+            track.seek_to_ms(a_ms);
+            dsp.reset_buffers();
+            time_pitch.reset();
+            silence_skipper.reset();
+            emit_snapshot(
+                &event_tx,
+                active.as_ref(),
+                output.as_ref(),
+                &controls,
+                ab_loop,
+            );
+            continue;
+        }
 
         let effective_end_ms = active_override
             .as_ref()
@@ -710,6 +835,7 @@ fn run_audio_thread(
         if hit_trim_end {
             let finished_vid = track.stream.video_id.clone();
             let played_ms = track.position_ms;
+            ab_loop = (None, None);
             let swapped_to =
                 swap_to_preloaded(&mut active, &mut preloaded, &mut automix_blender, &controls);
             let _ = event_tx.send(EngineEvent::TrackFinished {
@@ -717,7 +843,13 @@ fn run_audio_thread(
                 played_ms,
                 gapless_swapped_to: swapped_to,
             });
-            emit_snapshot(&event_tx, active.as_ref(), output.as_ref(), &controls);
+            emit_snapshot(
+                &event_tx,
+                active.as_ref(),
+                output.as_ref(),
+                &controls,
+                ab_loop,
+            );
             continue;
         }
 
@@ -817,10 +949,26 @@ fn run_audio_thread(
                     automix_incoming_cursor += blend_samples;
                 }
 
+                // Independent WSOLA Time-Stretch / Pitch-Shift (bypassed automatically if Bit-Perfect intact).
+                if !out.bit_perfect_status.intact && time_pitch.is_active() {
+                    dsp_scratch.clear();
+                    std::mem::swap(&mut dsp_scratch, &mut pending_samples);
+                    time_pitch.process(&dsp_scratch, &mut pending_samples);
+                }
+
+                // Real-Time Podcast Skip Silence (bypassed automatically if Bit-Perfect intact).
+                if !out.bit_perfect_status.intact && sound_lab.skip_silence {
+                    dsp_scratch.clear();
+                    std::mem::swap(&mut dsp_scratch, &mut pending_samples);
+                    silence_skipper.process(&dsp_scratch, &mut pending_samples);
+                }
+
                 // Run real-time Studio DSP chain (automatically bypassed bit-for-bit if Bit-Perfect intact).
                 dsp.process_interleaved(&mut pending_samples);
 
-                if last_telemetry.elapsed() >= Duration::from_millis(33) {
+                if !pending_samples.is_empty()
+                    && last_telemetry.elapsed() >= Duration::from_millis(33)
+                {
                     last_telemetry = Instant::now();
                     let tel = analyzer.analyze_stereo(&pending_samples);
                     let _ = event_tx.send(EngineEvent::Telemetry(Box::new(tel)));
@@ -831,6 +979,7 @@ fn run_audio_thread(
             {
                 let finished_vid = track.stream.video_id.clone();
                 let played_ms = track.position_ms.max(track.duration_ms);
+                ab_loop = (None, None);
                 let swapped_to =
                     swap_to_preloaded(&mut active, &mut preloaded, &mut automix_blender, &controls);
                 let _ = event_tx.send(EngineEvent::TrackFinished {
@@ -838,7 +987,13 @@ fn run_audio_thread(
                     played_ms,
                     gapless_swapped_to: swapped_to,
                 });
-                emit_snapshot(&event_tx, active.as_ref(), output.as_ref(), &controls);
+                emit_snapshot(
+                    &event_tx,
+                    active.as_ref(),
+                    output.as_ref(),
+                    &controls,
+                    ab_loop,
+                );
             }
             Err(err) => {
                 warn!("format reader ended: {err}");
@@ -846,18 +1001,25 @@ fn run_audio_thread(
                 let played_ms = track.position_ms;
                 active = None;
                 automix_blender = None;
+                ab_loop = (None, None);
                 let _ = event_tx.send(EngineEvent::TrackFinished {
                     video_id: finished_vid,
                     played_ms,
                     gapless_swapped_to: None,
                 });
-                emit_snapshot(&event_tx, None, output.as_ref(), &controls);
+                emit_snapshot(&event_tx, None, output.as_ref(), &controls, ab_loop);
             }
         }
 
         if last_snapshot.elapsed() >= Duration::from_millis(200) {
             last_snapshot = Instant::now();
-            emit_snapshot(&event_tx, active.as_ref(), output.as_ref(), &controls);
+            emit_snapshot(
+                &event_tx,
+                active.as_ref(),
+                output.as_ref(),
+                &controls,
+                ab_loop,
+            );
         }
     }
 }
@@ -885,6 +1047,7 @@ fn emit_snapshot(
     active: Option<&ActiveTrack>,
     output: Option<&AudioOutput>,
     controls: &SharedOutputControls,
+    ab_loop: (Option<u64>, Option<u64>),
 ) {
     let bp_status = output
         .map(|o| o.bit_perfect_status.clone())
@@ -910,6 +1073,8 @@ fn emit_snapshot(
             resolver_source: Some(track.stream.resolver_source.clone()),
             signal_path: track.signal_path(bp_status.intact),
             bit_perfect_status: bp_status,
+            ab_loop_start_ms: ab_loop.0,
+            ab_loop_end_ms: ab_loop.1,
         },
         None => PlaybackSnapshot {
             status: PlaybackStatus::Idle,
@@ -922,6 +1087,8 @@ fn emit_snapshot(
             resolver_source: None,
             bit_perfect_status: bp_status,
             signal_path: SignalPathInfo::default(),
+            ab_loop_start_ms: None,
+            ab_loop_end_ms: None,
         },
     };
     let _ = event_tx.send(EngineEvent::Snapshot(snapshot));

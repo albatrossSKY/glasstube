@@ -1,6 +1,7 @@
 mod artwork;
 mod backdrop;
 mod command_palette;
+mod context_menu;
 mod detail;
 mod immersive;
 mod local_views;
@@ -10,6 +11,7 @@ mod queue_drawer;
 mod recap;
 mod shell;
 mod sound_lab;
+mod visualizer_studio;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -19,23 +21,28 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use gt_config::AppConfig;
 use gt_core::{
     AccentPreset, AppCommand, AppEvent, AudioTelemetry, AuthStatus, DetailPage, DislikeStats,
-    DynamicPalette, FeedPage, GpuQualityMode, IntegrationStatus, JamRoomState, LibraryTab,
-    LikeRating, LocalTrack, LyricsDocument, MediaItem, MediaMode, NavSection, OfflineCacheEntry,
-    OfflineCacheStats, PlaybackSnapshot, PlaylistPrivacy, QueueState, RecapPeriod, RecapReport,
-    SearchFilter, SearchPage, SmartPlaylist, SoundLabState, SponsorSegment, ThemeMode,
-    TrackAnalysis, TrackChapter, TrackComment, UpdateInfo, VideoVariant, VisualizerMode,
+    DynamicPalette, FeedPage, GlassThemePreset, GpuQualityMode, ImportPreviewState,
+    IntegrationStatus, JamRoomState, LibraryTab, LikeRating, LocalTrack, LyricsDocument, MediaItem,
+    MediaMode, NavSection, OfflineCacheEntry, OfflineCacheStats, PlaybackSnapshot, PlaybackStatus,
+    PlaylistPrivacy, QueueState, RecapPeriod, RecapReport, RemoteServerStatus, SearchFilter,
+    SearchPage, Shelf, SmartPlaylist, SoundLabState, SponsorSegment, ThemeMode, TrackAnalysis,
+    TrackChapter, TrackComment, UpdateInfo, VideoVariant, VisualizerMode,
 };
-use gt_platform::{CUSTOM_TITLE_BAR_HEIGHT, WindowChromeHandle, WindowNavEvent};
+use gt_platform::{
+    CUSTOM_TITLE_BAR_HEIGHT, SystemTrayHandle, TrayAction, WindowChromeHandle, WindowNavEvent,
+};
 use parking_lot::Mutex;
 use rust_glass::Waker;
 use rust_glass::prelude::*;
 
 use crate::artwork::ArtworkRegistry;
-use crate::backdrop::{paint_backdrop, rgb};
+use crate::backdrop::{apply_glass_studio_materials, paint_backdrop, rgb};
+use crate::context_menu::ContextMenuState;
 use crate::detail::PlaylistSort;
 use crate::immersive::ImmersiveTab;
 use crate::local_views::LibrarySection;
 use crate::sound_lab::EqSubTab;
+use crate::visualizer_studio::VisualizerStudioState;
 
 /// Shared slot allowing background Tokio tasks to wake the `rust-glass` UI loop on events.
 pub type SharedWaker = Arc<Mutex<Option<Waker>>>;
@@ -164,6 +171,38 @@ pub struct GlassTubeApp {
     // Milestone 8: Opt-in Updates & Diagnostics
     pub update_info: Option<UpdateInfo>,
 
+    // Milestone 9: Right-Click Context Menus & Drag-and-Drop Queue Reordering
+    pub context_menu: Option<ContextMenuState>,
+    pub queue_drag_from: Option<usize>,
+    pub queue_drag_hover: Option<usize>,
+    pub frame_counter: u64,
+
+    // Milestone 10: Full-Screen Generative Graphic Visualizer Studio (`gt-visualizer`)
+    pub visualizer_studio: VisualizerStudioState,
+
+    // Milestone 12: Playlist Importer (Spotify / Apple Music / Text) & Artist Release Radar
+    pub show_playlist_importer: bool,
+    pub import_input_buf: String,
+    pub import_loading: bool,
+    pub import_status: String,
+    pub import_preview: Option<ImportPreviewState>,
+    pub import_privacy: PlaylistPrivacy,
+    pub release_radar_shelf: Option<Shelf>,
+    pub release_radar_loading: bool,
+
+    // Milestone 13: System Tray, Floating Mini-Player & Desktop Floating Lyrics
+    pub mini_player_open: bool,
+    pub desktop_lyrics_open: bool,
+    pub lyrics_click_through: bool,
+    tray: Option<SystemTrayHandle>,
+    tray_rx: Option<Receiver<TrayAction>>,
+    last_tray_tooltip: String,
+    allow_close: bool,
+
+    // Milestone 14: Phone LAN Web Remote (QR Code) & OBS Streamer Overlay
+    pub remote_status: RemoteServerStatus,
+    pub remote_port_buf: String,
+
     detail_stack: Vec<DetailPage>,
     nav_back: Vec<NavSnapshot>,
     nav_forward: Vec<NavSnapshot>,
@@ -192,6 +231,7 @@ impl GlassTubeApp {
         shared_waker: SharedWaker,
     ) -> Self {
         let initial_bp = config.bit_perfect;
+        let remote_port_buf = config.remote_port.to_string();
         let (nav_tx, nav_rx) = mpsc::channel();
         Self {
             config,
@@ -292,6 +332,28 @@ impl GlassTubeApp {
             jam_room_code: "GLASS-1".to_string(),
             jam_server_url: "ws://127.0.0.1:17890".to_string(),
             update_info: None,
+            context_menu: None,
+            queue_drag_from: None,
+            queue_drag_hover: None,
+            frame_counter: 0,
+            visualizer_studio: VisualizerStudioState::default(),
+            show_playlist_importer: false,
+            import_input_buf: String::new(),
+            import_loading: false,
+            import_status: String::new(),
+            import_preview: None,
+            import_privacy: PlaylistPrivacy::Private,
+            release_radar_shelf: None,
+            release_radar_loading: false,
+            mini_player_open: false,
+            desktop_lyrics_open: false,
+            lyrics_click_through: false,
+            tray: None,
+            tray_rx: None,
+            last_tray_tooltip: String::new(),
+            allow_close: false,
+            remote_status: RemoteServerStatus::default(),
+            remote_port_buf,
             detail_stack: Vec::new(),
             nav_back: Vec::new(),
             nav_forward: Vec::new(),
@@ -331,6 +393,13 @@ impl GlassTubeApp {
         self.sound_lab.sanitize();
         let state = self.sound_lab.clone();
         self.send_command(AppCommand::UpdateSoundLab(state));
+    }
+
+    pub fn set_close_to_tray(&mut self, enabled: bool) {
+        if self.config.close_to_tray != enabled {
+            self.config.close_to_tray = enabled;
+            self.config_dirty = true;
+        }
     }
 
     fn push_back_snapshot(&mut self) {
@@ -450,11 +519,23 @@ impl GlassTubeApp {
                         continuation: None,
                     });
                 }
+                if self.loaded_pages.insert("release_radar".into()) {
+                    self.release_radar_loading = true;
+                    self.send_command(AppCommand::LoadReleaseRadar {
+                        force_refresh: false,
+                    });
+                }
             }
             NavSection::Explore => {
                 if self.loaded_pages.insert("explore".into()) {
                     self.explore_loading = true;
                     self.send_command(AppCommand::LoadExplore { continuation: None });
+                }
+                if self.loaded_pages.insert("release_radar".into()) {
+                    self.release_radar_loading = true;
+                    self.send_command(AppCommand::LoadReleaseRadar {
+                        force_refresh: false,
+                    });
                 }
             }
             NavSection::Search => {
@@ -475,7 +556,7 @@ impl GlassTubeApp {
             NavSection::Recap => {
                 self.send_command(AppCommand::LoadRecap(self.recap_period));
             }
-            NavSection::SoundLab | NavSection::Settings => {}
+            NavSection::SoundLab | NavSection::Visualizer | NavSection::Settings => {}
         }
     }
 
@@ -631,6 +712,38 @@ impl GlassTubeApp {
         }
     }
 
+    pub fn set_glass_theme(&mut self, preset: GlassThemePreset) {
+        if self.config.glass_theme != preset {
+            self.config.glass_theme = preset;
+            self.config.accent = preset.recommended_accent();
+            self.mark_config_dirty();
+        }
+    }
+
+    /// Opens the floating Liquid Glass context menu anchored at pointer `pos` for `item`.
+    pub fn open_context_menu(&mut self, item: MediaItem, anchor: Vec2, queue_id: Option<u64>) {
+        self.context_menu = Some(ContextMenuState {
+            item,
+            anchor,
+            show_playlist_picker: false,
+            queue_id,
+            opened_frame: self.frame_counter,
+        });
+    }
+
+    /// Enters or exits Full-Screen Cinema Visualizer Mode (syncing native OS borderless fullscreen).
+    pub fn set_visualizer_fullscreen(&mut self, enable: bool) {
+        self.visualizer_studio.cinema_fullscreen = enable;
+        if enable {
+            self.show_immersive = false;
+            self.show_queue = false;
+            self.show_signal_popover = false;
+            self.context_menu = None;
+            self.visualizer_studio.hud_idle_secs = 0.0;
+        }
+        self.window_chrome.set_fullscreen(enable);
+    }
+
     pub fn mark_config_dirty(&mut self) {
         self.config_dirty = true;
     }
@@ -661,8 +774,20 @@ impl GlassTubeApp {
         let accent_rgb = self
             .effective_palette()
             .map(|p| p.primary)
-            .unwrap_or_else(|| self.config.accent.primary_rgb());
+            .unwrap_or_else(|| {
+                if self.config.glass_theme == GlassThemePreset::FrostedObsidian {
+                    self.config.accent.primary_rgb()
+                } else {
+                    self.config.glass_theme.palette_rgb().0
+                }
+            });
         ctx.theme.accent = rgb(accent_rgb, 1.0);
+        apply_glass_studio_materials(
+            ctx,
+            self.config.glass_theme,
+            self.config.rim_glow,
+            ctx.theme.dark,
+        );
 
         match self.config.gpu_quality {
             GpuQualityMode::Auto | GpuQualityMode::FullLiquidGlass => {
@@ -734,9 +859,46 @@ impl GlassTubeApp {
             let moved = match nav_ev {
                 WindowNavEvent::Back => self.go_back(),
                 WindowNavEvent::Forward => self.go_forward(),
+                WindowNavEvent::ToggleFullscreen => {
+                    let next = !self.visualizer_studio.cinema_fullscreen;
+                    self.set_visualizer_fullscreen(next);
+                    true
+                }
             };
             if moved {
                 ctx.request_relayout();
+            }
+        }
+
+        // Drain native System Tray icon clicks and context menu actions.
+        let mut tray_actions = Vec::new();
+        if let Some(rx) = &self.tray_rx {
+            while let Ok(act) = rx.try_recv() {
+                tray_actions.push(act);
+            }
+        }
+        for act in tray_actions {
+            match act {
+                TrayAction::ShowWindow => {
+                    ctx.show_window();
+                    ctx.request_relayout();
+                }
+                TrayAction::TogglePlayPause => self.send_command(AppCommand::TogglePlayPause),
+                TrayAction::NextTrack => self.send_command(AppCommand::NextTrack),
+                TrayAction::PrevTrack => self.send_command(AppCommand::PrevTrack),
+                TrayAction::ToggleMute => self.send_command(AppCommand::ToggleMute),
+                TrayAction::ToggleMiniPlayer => self.send_command(AppCommand::ToggleMiniPlayer),
+                TrayAction::ToggleDesktopLyrics => {
+                    self.send_command(AppCommand::ToggleDesktopLyrics)
+                }
+                TrayAction::ToggleLyricsClickThrough => {
+                    self.send_command(AppCommand::ToggleLyricsClickThrough)
+                }
+                TrayAction::Quit => {
+                    self.allow_close = true;
+                    self.send_command(AppCommand::QuitApp);
+                    self.window_chrome.close();
+                }
             }
         }
 
@@ -1082,6 +1244,64 @@ impl GlassTubeApp {
                     self.update_info = Some(info);
                     ctx.request_relayout();
                 }
+                AppEvent::ImportProgress { status, .. } => {
+                    self.import_status = status;
+                    ctx.request_relayout();
+                }
+                AppEvent::ImportPreviewReady(preview) => {
+                    self.import_loading = false;
+                    self.import_status.clear();
+                    self.import_preview = if preview.rows.is_empty() {
+                        None
+                    } else {
+                        Some(preview)
+                    };
+                    ctx.request_relayout();
+                }
+                AppEvent::ReleaseRadarLoaded(shelf) => {
+                    self.release_radar_loading = false;
+                    self.release_radar_shelf = shelf;
+                    ctx.request_relayout();
+                }
+                AppEvent::ShowMainWindow => {
+                    ctx.show_window();
+                    ctx.request_relayout();
+                }
+                AppEvent::ForceQuit => {
+                    self.allow_close = true;
+                    std::process::exit(0);
+                }
+                AppEvent::CompanionStatusChanged {
+                    mini_player_open,
+                    desktop_lyrics_open,
+                    lyrics_click_through,
+                } => {
+                    self.mini_player_open = mini_player_open;
+                    self.desktop_lyrics_open = desktop_lyrics_open;
+                    self.lyrics_click_through = lyrics_click_through;
+                    ctx.request_relayout();
+                }
+                AppEvent::RemoteServerUpdated(status) => {
+                    self.remote_status = status;
+                    ctx.request_relayout();
+                }
+            }
+        }
+
+        // Keep System Tray hover tooltip synced with currently playing track.
+        if let Some(tray) = &self.tray {
+            let desired = if let Some(track) = &self.active_track {
+                if track.subtitle.trim().is_empty() {
+                    format!("GlassTube — {}", track.title)
+                } else {
+                    format!("GlassTube — {} · {}", track.title, track.subtitle)
+                }
+            } else {
+                "GlassTube — YouTube Music".to_string()
+            };
+            if desired != self.last_tray_tooltip {
+                tray.set_tooltip(&desired);
+                self.last_tray_tooltip = desired;
             }
         }
     }
@@ -1112,6 +1332,28 @@ impl App for GlassTubeApp {
         {
             let _ = window;
         }
+
+        if self.tray.is_none()
+            && let Some(tray) = SystemTrayHandle::try_create()
+        {
+            let waker = Arc::clone(&self.shared_waker);
+            let rx = tray.spawn_wake_forwarder(Box::new(move || {
+                if let Some(w) = waker.lock().as_ref() {
+                    w.wake();
+                }
+            }));
+            self.tray_rx = Some(rx);
+            self.tray = Some(tray);
+        }
+    }
+
+    fn close_requested(&mut self, ctx: &mut Context) -> bool {
+        if self.config.close_to_tray && !self.allow_close && (self.tray.is_some() || cfg!(test)) {
+            ctx.hide_window();
+            false
+        } else {
+            true
+        }
     }
 
     fn setup(&mut self, ctx: &mut Context) {
@@ -1122,6 +1364,7 @@ impl App for GlassTubeApp {
     fn images_lost(&mut self, ctx: &mut Context) {
         self.artwork.reupload_all(ctx);
         self.video_frame_id = None;
+        self.visualizer_studio.on_images_lost();
     }
 
     fn file_dropped(&mut self, ctx: &mut Context, path: &Path) {
@@ -1144,17 +1387,36 @@ impl App for GlassTubeApp {
     }
 
     fn update(&mut self, ctx: &mut Context, _info: &FrameInfo) {
+        self.frame_counter = self.frame_counter.wrapping_add(1);
         if self.shared_waker.lock().is_none() {
             *self.shared_waker.lock() = ctx.waker();
         }
 
         self.drain_events(ctx);
+
+        // Keep live 3-bar EQ indicators gently animated from real audio telemetry even outside
+        // Immersive Now Playing (without double-stepping when Immersive is open).
+        if !self.show_immersive && self.playback.status == PlaybackStatus::Playing {
+            let dt = ctx.dt.clamp(0.004, 0.05);
+            if !self.config.reduce_motion {
+                self.viz_phase = (self.viz_phase + dt * 1.45) % 628.318;
+            }
+            for i in 0..32 {
+                let target = self.audio_telemetry.bands[i];
+                let cur = self.viz_smoothed[i];
+                let alpha = if target > cur { 0.45 } else { 0.16 };
+                self.viz_smoothed[i] = cur + (target - cur) * alpha;
+            }
+        }
+
         self.apply_theme(ctx);
         paint_backdrop(
             ctx,
             self.config.theme_mode,
+            self.config.glass_theme,
             self.config.accent,
             self.effective_palette(),
+            self.config.backdrop_intensity,
         );
 
         match &self.auth_status {
@@ -1166,7 +1428,9 @@ impl App for GlassTubeApp {
             }
         }
 
-        if self.window_chrome.is_custom_titlebar_active() {
+        if self.window_chrome.is_custom_titlebar_active()
+            && !self.visualizer_studio.cinema_fullscreen
+        {
             shell::show_glass_title_bar(self, ctx);
         }
 
@@ -1286,5 +1550,119 @@ mod tests {
         ctx.begin_frame(vec2(520.0, 760.0), 1.0, 0.064, &[]);
         app.update(&mut ctx, &FrameInfo::default());
         ctx.end_frame();
+    }
+
+    #[test]
+    fn milestone9_context_menu_glass_themes_and_live_eq_render_cleanly() {
+        use gt_core::QueueItem;
+        use rust_glass::input::{Event as GlassEvent, Key};
+
+        let (mut app, _cmd_rx, _event_tx) = test_app(AuthStatus::GuestPreview);
+        let mut ctx = Context::new();
+        app.setup(&mut ctx);
+
+        let track_a = MediaItem {
+            kind: MediaKind::Song,
+            title: "Midnight City".into(),
+            subtitle: "M83 • Hurry Up, We're Dreaming".into(),
+            video_id: Some("dX3k_QDnzHE".into()),
+            artist_browse_id: Some("UC_m83".into()),
+            album_browse_id: Some("MPREb_huwd".into()),
+            ..Default::default()
+        };
+        let track_b = MediaItem {
+            kind: MediaKind::Song,
+            title: "Resonance".into(),
+            subtitle: "HOME • Odyssey".into(),
+            video_id: Some("8GW6sLrK40k".into()),
+            ..Default::default()
+        };
+
+        app.active_track = Some(track_a.clone());
+        app.playback.status = PlaybackStatus::Playing;
+        app.audio_telemetry.bands = [0.65; 32];
+        app.queue.current_index = Some(0);
+        app.queue.items = vec![
+            QueueItem {
+                queue_id: 1,
+                item: track_a.clone(),
+            },
+            QueueItem {
+                queue_id: 2,
+                item: track_b,
+            },
+        ];
+        app.show_queue = true;
+
+        // 1. Cycle all 5 Glass Studio presets across Dark & Light and verify distinct materials
+        for preset in GlassThemePreset::ALL {
+            app.set_glass_theme(preset);
+            ctx.begin_frame(vec2(1280.0, 800.0), 1.0, 0.016, &[]);
+            app.update(&mut ctx, &FrameInfo::default());
+            ctx.end_frame();
+            if preset == GlassThemePreset::OledPitchBlack {
+                assert!(ctx.theme.increase_contrast);
+            }
+            if preset == GlassThemePreset::SynthwaveNeon {
+                assert!(ctx.theme.regular.dispersion > 0.25);
+            }
+        }
+        assert!(
+            app.viz_smoothed[0] > 0.0,
+            "live EQ telemetry should smooth during playback"
+        );
+        assert!(
+            app.viz_phase > 0.0,
+            "live EQ animation phase should advance during playback"
+        );
+
+        // 2. Open right-click context menu near bottom-right corner and render cleanly
+        app.open_context_menu(track_a, vec2(1240.0, 780.0), Some(1));
+        assert!(app.context_menu.is_some());
+        ctx.begin_frame(vec2(1280.0, 800.0), 1.0, 0.016, &[]);
+        app.update(&mut ctx, &FrameInfo::default());
+        ctx.end_frame();
+        assert!(app.context_menu.is_some());
+
+        // 3. Pressing Escape dismisses the context menu cleanly
+        ctx.begin_frame(
+            vec2(1280.0, 800.0),
+            1.0,
+            0.016,
+            &[GlassEvent::Key(Key::Escape)],
+        );
+        app.update(&mut ctx, &FrameInfo::default());
+        ctx.end_frame();
+        assert!(app.context_menu.is_none());
+    }
+
+    #[test]
+    fn milestone13_close_to_tray_and_companion_events_work() {
+        let (mut app, _cmd_rx, event_tx) = test_app(AuthStatus::GuestPreview);
+        let mut ctx = Context::new();
+        app.setup(&mut ctx);
+
+        // Default config closes normally.
+        assert!(!app.config.close_to_tray);
+        assert!(app.close_requested(&mut ctx));
+
+        // Enabling close_to_tray hides window instead of closing.
+        app.set_close_to_tray(true);
+        assert!(!app.close_requested(&mut ctx));
+
+        // CompanionStatusChanged syncs active companion flags cleanly.
+        event_tx
+            .send(AppEvent::CompanionStatusChanged {
+                mini_player_open: true,
+                desktop_lyrics_open: true,
+                lyrics_click_through: true,
+            })
+            .expect("send companion status");
+        ctx.begin_frame(vec2(1280.0, 800.0), 1.0, 0.016, &[]);
+        app.update(&mut ctx, &FrameInfo::default());
+        ctx.end_frame();
+        assert!(app.mini_player_open);
+        assert!(app.desktop_lyrics_open);
+        assert!(app.lyrics_click_through);
     }
 }

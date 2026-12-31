@@ -769,3 +769,503 @@ async fn live_probe_diag() {
         Err(err) => panic!("EXACT SYMPHONIA PROBE ERROR: {err:?} -> {err}"),
     }
 }
+
+#[test]
+fn milestone9_queue_drag_drop_context_menu_and_glass_studio_e2e() {
+    use gt_core::{GlassThemePreset, MediaItem, MediaKind, QueueItem, Shelf, ShelfLayout};
+    use rust_glass::input::Event as GlassEvent;
+
+    let (cmd_tx, cmd_rx) = mpsc::channel();
+    let (_event_tx, event_rx) = mpsc::channel();
+    let waker: SharedWaker = Arc::new(Mutex::new(None));
+    let mut app = GlassTubeApp::new(
+        AppConfig::default(),
+        None,
+        AuthStatus::GuestPreview,
+        cmd_tx,
+        event_rx,
+        waker,
+    );
+
+    let items: Vec<MediaItem> = (0..4)
+        .map(|i| MediaItem {
+            kind: MediaKind::Song,
+            title: format!("Track {i}"),
+            subtitle: format!("Artist {i} • Album {i}"),
+            video_id: Some(format!("vid_{i:07}")),
+            artist_browse_id: Some(format!("UC_artist_{i}")),
+            album_browse_id: Some(format!("MPREb_album_{i}")),
+            ..Default::default()
+        })
+        .collect();
+
+    app.home_feed.shelves = vec![Shelf {
+        title: "Quick picks".into(),
+        strapline: None,
+        layout: ShelfLayout::List,
+        items: items.clone(),
+        more_browse_id: None,
+        more_browse_params: None,
+    }];
+    app.active_track = Some(items[0].clone());
+    app.queue.current_index = Some(0);
+    app.queue.items = items
+        .iter()
+        .enumerate()
+        .map(|(i, item)| QueueItem {
+            queue_id: i as u64 + 1,
+            item: item.clone(),
+        })
+        .collect();
+    app.show_queue = true;
+
+    let mut ctx = Context::new();
+    app.setup(&mut ctx);
+    let frame = FrameInfo::default();
+    let mut t = 0.0;
+
+    // Warm up layout
+    for _ in 0..4 {
+        t += 0.016;
+        ctx.begin_frame(vec2(1280.0, 820.0), 1.0, t, &[]);
+        app.update(&mut ctx, &frame);
+        ctx.end_frame();
+    }
+
+    // 1. Simulate dragging queue item 0 down toward item 2 and releasing -> emits QueueMove
+    app.queue_drag_from = Some(0);
+    app.queue_drag_hover = Some(2);
+    t += 0.016;
+    // Pointer released (down == false) commits QueueMove { from: 0, to: 2 }
+    ctx.begin_frame(vec2(1280.0, 820.0), 1.0, t, &[GlassEvent::PointerUp]);
+    app.update(&mut ctx, &frame);
+    ctx.end_frame();
+
+    let mut moved = false;
+    while let Ok(cmd) = cmd_rx.try_recv() {
+        if matches!(cmd, AppCommand::QueueMove { from: 0, to: 2 }) {
+            moved = true;
+        }
+    }
+    assert!(moved, "releasing dragged queue item must emit QueueMove");
+    assert!(app.queue_drag_from.is_none());
+
+    // 2. Context menu settles cleanly with zero layout flicker and dismisses on outside click
+    app.open_context_menu(items[0].clone(), vec2(420.0, 300.0), Some(1));
+    for _ in 0..6 {
+        t += 0.016;
+        ctx.begin_frame(vec2(1280.0, 820.0), 1.0, t, &[]);
+        app.update(&mut ctx, &frame);
+        ctx.end_frame();
+    }
+    assert!(app.context_menu.is_some());
+    assert!(
+        !ctx.wants_relayout(),
+        "open context menu must settle with zero flicker"
+    );
+
+    // Click far outside the context menu -> dismisses immediately
+    t += 0.016;
+    ctx.begin_frame(
+        vec2(1280.0, 820.0),
+        1.0,
+        t,
+        &[
+            GlassEvent::PointerMoved(vec2(20.0, 20.0)),
+            GlassEvent::PointerDown,
+        ],
+    );
+    app.update(&mut ctx, &frame);
+    ctx.end_frame();
+    assert!(
+        app.context_menu.is_none(),
+        "clicking outside context menu must dismiss it"
+    );
+
+    // 3. All 5 Glass Studio presets settle cleanly on Settings with zero flicker
+    app.show_queue = false;
+    app.navigate_to(NavSection::Settings);
+    for preset in GlassThemePreset::ALL {
+        app.set_glass_theme(preset);
+        for _ in 0..8 {
+            t += 0.016;
+            ctx.begin_frame(vec2(1280.0, 820.0), 1.0, t, &[]);
+            app.update(&mut ctx, &frame);
+            ctx.end_frame();
+        }
+        assert!(
+            !ctx.wants_relayout(),
+            "Settings + Glass Studio preset {:?} must settle with zero flicker",
+            preset
+        );
+    }
+}
+
+#[test]
+fn milestone10_visualizer_studio_cinema_and_immersive_modes_e2e() {
+    use gt_core::{MediaItem, MediaKind, PlaybackStatus, VisualizerMode};
+    use rust_glass::input::{Event as GlassEvent, Key};
+
+    let (cmd_tx, _cmd_rx) = mpsc::channel();
+    let (_event_tx, event_rx) = mpsc::channel();
+    let waker: SharedWaker = Arc::new(Mutex::new(None));
+    let mut app = GlassTubeApp::new(
+        AppConfig::default(),
+        None,
+        AuthStatus::GuestPreview,
+        cmd_tx,
+        event_rx,
+        waker,
+    );
+    app.visualizer_studio.prefer_cpu = true;
+    app.active_track = Some(MediaItem {
+        kind: MediaKind::Song,
+        title: "Feedback Dream".into(),
+        subtitle: "GlassTube Live • 128 BPM".into(),
+        video_id: Some("viz_test_01".into()),
+        ..Default::default()
+    });
+    app.playback.status = PlaybackStatus::Playing;
+    app.audio_telemetry.bands = [0.6; 32];
+    app.audio_telemetry.bands_64 = [0.6; 64];
+    app.audio_telemetry.bass = 0.78;
+    app.audio_telemetry.mids = 0.62;
+    app.audio_telemetry.treble = 0.51;
+    app.audio_telemetry.beat_energy = 0.85;
+    app.audio_telemetry.estimated_bpm = 128.0;
+
+    let mut ctx = Context::new();
+    app.setup(&mut ctx);
+    let frame = FrameInfo::default();
+    let mut t = 0.0;
+
+    // 1. Open Visualizer Studio (3-pane view) and confirm thumbnails, live frame, and zero relayout flicker
+    app.navigate_to(NavSection::Visualizer);
+    for _ in 0..8 {
+        t += 0.016;
+        ctx.begin_frame(vec2(1280.0, 820.0), 1.0, t, &[]);
+        app.update(&mut ctx, &frame);
+        ctx.end_frame();
+    }
+    assert!(
+        app.visualizer_studio.frame_image_id.is_some(),
+        "Visualizer Studio must upload a live rendered RGBA frame"
+    );
+    assert!(
+        app.visualizer_studio
+            .thumb_ids
+            .iter()
+            .all(|id| id.is_some()),
+        "All 10 preset preview thumbnails must be generated and uploaded"
+    );
+    assert!(
+        !ctx.wants_relayout(),
+        "Visualizer Studio 3-pane layout must settle with zero flicker"
+    );
+
+    // 2. Enter Full-Screen Cinema Mode, verify HUD auto-hides after idle, and Escape exits cleanly
+    app.set_visualizer_fullscreen(true);
+    assert!(app.visualizer_studio.cinema_fullscreen);
+    for _ in 0..4 {
+        t += 0.016;
+        ctx.begin_frame(vec2(1280.0, 820.0), 1.0, t, &[]);
+        app.update(&mut ctx, &frame);
+        ctx.end_frame();
+    }
+    assert!(app.visualizer_studio.cinema_fullscreen);
+
+    // Simulate 4s idle -> HUD hides cleanly without panic or flicker
+    app.visualizer_studio.hud_idle_secs = 4.0;
+    t += 0.016;
+    ctx.begin_frame(vec2(1280.0, 820.0), 1.0, t, &[]);
+    app.update(&mut ctx, &frame);
+    ctx.end_frame();
+
+    // Press Escape -> exits Cinema Fullscreen cleanly
+    t += 0.016;
+    ctx.begin_frame(vec2(1280.0, 820.0), 1.0, t, &[GlassEvent::Key(Key::Escape)]);
+    app.update(&mut ctx, &frame);
+    ctx.end_frame();
+    assert!(
+        !app.visualizer_studio.cinema_fullscreen,
+        "Escape must exit Full-Screen Cinema Mode"
+    );
+
+    // 3. Verify all 6 Immersive Now Playing visualizer modes (including CircularHalo & AuroraRibbons)
+    app.show_immersive = true;
+    for mode in VisualizerMode::ALL {
+        app.visualizer_mode = mode;
+        for _ in 0..6 {
+            t += 0.016;
+            ctx.begin_frame(vec2(1280.0, 820.0), 1.0, t, &[]);
+            app.update(&mut ctx, &frame);
+            ctx.end_frame();
+        }
+        assert!(
+            !ctx.wants_relayout(),
+            "Immersive Now Playing visualizer mode {:?} must settle cleanly",
+            mode
+        );
+    }
+}
+
+#[test]
+fn milestone11_ab_loop_autodj_time_pitch_silence_and_device_profiles_e2e() {
+    use gt_core::{MediaItem, MediaKind, PlaybackStatus};
+    use rust_glass::input::{Event as GlassEvent, Key};
+
+    let (cmd_tx, cmd_rx) = mpsc::channel();
+    let (_event_tx, event_rx) = mpsc::channel();
+    let waker: SharedWaker = Arc::new(Mutex::new(None));
+    let mut app = GlassTubeApp::new(
+        AppConfig::default(),
+        None,
+        AuthStatus::GuestPreview,
+        cmd_tx,
+        event_rx,
+        waker,
+    );
+    app.active_track = Some(MediaItem {
+        kind: MediaKind::Song,
+        title: "Deep House Live Set (1 Hour)".into(),
+        subtitle: "DJ GlassTube • Club Mix".into(),
+        video_id: Some("dj_mix_001".into()),
+        ..Default::default()
+    });
+    app.playback.status = PlaybackStatus::Playing;
+    app.playback.duration_ms = 3_600_000; // 60 min long-form DJ mix -> shows speed pill!
+    app.playback.position_ms = 60_000;
+
+    let mut ctx = Context::new();
+    app.setup(&mut ctx);
+    let frame = FrameInfo::default();
+    let mut t = 0.0;
+
+    // 1. Pressing '[' sets A marker at current position (60_000 ms)
+    t += 0.016;
+    ctx.begin_frame(
+        vec2(1280.0, 820.0),
+        1.0,
+        t,
+        &[GlassEvent::Key(Key::Char('['))],
+    );
+    app.update(&mut ctx, &frame);
+    ctx.end_frame();
+
+    let mut saw_a = false;
+    while let Ok(cmd) = cmd_rx.try_recv() {
+        if matches!(
+            cmd,
+            AppCommand::SetAbLoop {
+                start_ms: Some(60_000),
+                end_ms: None
+            }
+        ) {
+            saw_a = true;
+        }
+    }
+    assert!(saw_a, "pressing '[' must emit SetAbLoop start marker");
+
+    // 2. Apply active A-B markers, WSOLA tempo/pitch, Skip Silence, and verify zero flicker on Sound Lab + Queue!
+    app.playback.ab_loop_start_ms = Some(60_000);
+    app.playback.ab_loop_end_ms = Some(120_000);
+    app.sound_lab.speed = 1.25;
+    app.sound_lab.preserve_pitch = true;
+    app.sound_lab.pitch_semitones = -2.0;
+    app.sound_lab.skip_silence = true;
+    app.show_queue = true;
+    app.navigate_to(NavSection::SoundLab);
+
+    for _ in 0..8 {
+        t += 0.016;
+        ctx.begin_frame(vec2(1280.0, 820.0), 1.0, t, &[]);
+        app.update(&mut ctx, &frame);
+        ctx.end_frame();
+    }
+    assert!(
+        !ctx.wants_relayout(),
+        "Sound Lab + A-B Loop markers + Queue Auto-DJ button must settle with zero flicker"
+    );
+}
+
+#[test]
+fn milestone12_playlist_importer_and_release_radar_e2e() {
+    use gt_core::{ImportMatchRow, ImportPreviewState, MediaItem, MediaKind, Shelf, ShelfLayout};
+
+    let (cmd_tx, _cmd_rx) = mpsc::channel();
+    let (event_tx, event_rx) = mpsc::channel();
+    let waker: SharedWaker = Arc::new(Mutex::new(None));
+    let mut app = GlassTubeApp::new(
+        AppConfig::default(),
+        None,
+        AuthStatus::GuestPreview,
+        cmd_tx,
+        event_rx,
+        waker,
+    );
+
+    let matched_track = MediaItem {
+        kind: MediaKind::Song,
+        title: "Digital Love".into(),
+        subtitle: "Daft Punk • Discovery".into(),
+        video_id: Some("4whD6uAryMs".into()),
+        ..Default::default()
+    };
+
+    // 1. Deliver Release Radar shelf and confirm zero-flicker rendering on Home & Explore
+    event_tx
+        .send(AppEvent::ReleaseRadarLoaded(Some(Shelf {
+            title: "New Releases from Your Artists".into(),
+            strapline: Some("RELEASE RADAR".into()),
+            layout: ShelfLayout::Carousel,
+            items: vec![MediaItem {
+                kind: MediaKind::Album,
+                title: "Random Access Memories (10th Anniversary)".into(),
+                subtitle: "Daft Punk • Album • 2023".into(),
+                browse_id: Some("MPREb_ram10".into()),
+                ..Default::default()
+            }],
+            more_browse_id: None,
+            more_browse_params: None,
+        })))
+        .expect("send radar");
+
+    // 2. Deliver Playlist Importer preview with matched & unmatched rows
+    event_tx
+        .send(AppEvent::ImportPreviewReady(ImportPreviewState {
+            playlist_title: "Late Night Synth".into(),
+            source_label: "Spotify".into(),
+            rows: vec![
+                ImportMatchRow {
+                    source_title: "Digital Love".into(),
+                    source_artist: "Daft Punk".into(),
+                    matched: Some(matched_track),
+                    confidence: 0.96,
+                    selected: true,
+                },
+                ImportMatchRow {
+                    source_title: "Obscure Demo Track".into(),
+                    source_artist: "Unknown".into(),
+                    matched: None,
+                    confidence: 0.0,
+                    selected: false,
+                },
+            ],
+        }))
+        .expect("send import preview");
+
+    let mut ctx = Context::new();
+    app.setup(&mut ctx);
+    let frame = FrameInfo::default();
+    let mut t = 0.0;
+
+    for nav in [NavSection::Home, NavSection::Explore, NavSection::Library] {
+        app.navigate_to(nav);
+        app.show_playlist_importer = nav == NavSection::Library;
+        for _ in 0..8 {
+            t += 0.016;
+            ctx.begin_frame(vec2(1280.0, 820.0), 1.0, t, &[]);
+            app.update(&mut ctx, &frame);
+            ctx.end_frame();
+        }
+        assert!(
+            !ctx.wants_relayout(),
+            "Milestone 12 view {:?} must settle with zero layout flicker",
+            nav
+        );
+    }
+    assert!(app.release_radar_shelf.is_some());
+    assert!(app.import_preview.is_some());
+}
+
+#[test]
+fn milestone13_tray_companion_controls_and_settings_e2e() {
+    // 1. Verify procedural Liquid Glass tray/window icon generates valid RGBA pixels.
+    let (w, h, rgba) = gt_platform::glasstube_icon_rgba(32);
+    assert_eq!((w, h), (32, 32));
+    assert_eq!(rgba.len(), 32 * 32 * 4);
+    let center = (16 * 32 + 16) * 4;
+    assert_eq!(rgba[center + 3], 255, "center pixel must be fully opaque");
+
+    // 2. Verify Settings Desktop Companions card, Player Bar pills, and zero layout flicker.
+    let (cmd_tx, _cmd_rx) = mpsc::channel();
+    let (event_tx, event_rx) = mpsc::channel();
+    let waker = Arc::new(parking_lot::Mutex::new(None));
+    let cfg = AppConfig {
+        close_to_tray: true,
+        ..Default::default()
+    };
+    let mut app = GlassTubeApp::new(cfg, None, AuthStatus::GuestPreview, cmd_tx, event_rx, waker);
+
+    event_tx
+        .send(AppEvent::CompanionStatusChanged {
+            mini_player_open: true,
+            desktop_lyrics_open: true,
+            lyrics_click_through: false,
+        })
+        .expect("send companion event");
+
+    let mut ctx = Context::new();
+    app.setup(&mut ctx);
+    let frame = FrameInfo::default();
+    let mut t = 0.0;
+
+    app.navigate_to(NavSection::Settings);
+    for _ in 0..8 {
+        t += 0.016;
+        ctx.begin_frame(vec2(1280.0, 820.0), 1.0, t, &[]);
+        app.update(&mut ctx, &frame);
+        ctx.end_frame();
+    }
+    assert!(
+        !ctx.wants_relayout(),
+        "Settings Desktop Companions & System Tray section must settle cleanly"
+    );
+    assert!(app.mini_player_open);
+    assert!(app.desktop_lyrics_open);
+    assert!(app.config.close_to_tray);
+}
+
+#[test]
+fn milestone14_lan_remote_qr_code_and_obs_overlay_settings_e2e() {
+    let (cmd_tx, _cmd_rx) = mpsc::channel();
+    let (event_tx, event_rx) = mpsc::channel();
+    let waker = Arc::new(parking_lot::Mutex::new(None));
+    let cfg = AppConfig {
+        remote_enabled: true,
+        remote_port: 17990,
+        remote_pin: "4242".into(),
+        ..Default::default()
+    };
+    let mut app = GlassTubeApp::new(cfg, None, AuthStatus::GuestPreview, cmd_tx, event_rx, waker);
+
+    event_tx
+        .send(AppEvent::RemoteServerUpdated(gt_core::RemoteServerStatus {
+            running: true,
+            remote_url: "http://192.168.1.42:17990".into(),
+            obs_overlay_url: "http://192.168.1.42:17990/overlay".into(),
+            api_url: "http://192.168.1.42:17990/api/now-playing".into(),
+            pin_required: true,
+            error: None,
+        }))
+        .expect("send remote status");
+
+    let mut ctx = Context::new();
+    app.setup(&mut ctx);
+    let frame = FrameInfo::default();
+    let mut t = 0.0;
+
+    app.navigate_to(NavSection::Settings);
+    for _ in 0..8 {
+        t += 0.016;
+        ctx.begin_frame(vec2(1280.0, 820.0), 1.0, t, &[]);
+        app.update(&mut ctx, &frame);
+        ctx.end_frame();
+    }
+    assert!(
+        !ctx.wants_relayout(),
+        "Settings Phone LAN Remote + QR Code section must settle with zero flicker"
+    );
+    assert!(app.remote_status.running);
+    assert!(app.remote_status.pin_required);
+}

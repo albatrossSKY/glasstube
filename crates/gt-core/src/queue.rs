@@ -182,6 +182,10 @@ pub struct PlaybackSnapshot {
     pub resolver_source: Option<String>,
     pub bit_perfect_status: BitPerfectStatus,
     pub signal_path: SignalPathInfo,
+    /// Optional A–B section loop start marker (ms).
+    pub ab_loop_start_ms: Option<u64>,
+    /// Optional A–B section loop end marker (ms).
+    pub ab_loop_end_ms: Option<u64>,
 }
 
 /// Result of querying YouTube Music's `/next` endpoint for an Up Next / Radio queue.

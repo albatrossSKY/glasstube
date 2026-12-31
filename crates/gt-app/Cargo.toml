@@ -12,6 +12,7 @@ path = "src/main.rs"
 [dependencies]
 anyhow.workspace = true
 chrono.workspace = true
+futures-util.workspace = true
 gt-artwork.workspace = true
 gt-audio.workspace = true
 gt-auth.workspace = true
@@ -28,10 +29,16 @@ gt-platform.workspace = true
 gt-resolver.workspace = true
 gt-ui.workspace = true
 gt-video.workspace = true
+image.workspace = true
 parking_lot.workspace = true
 rand.workspace = true
 reqwest.workspace = true
 rust-glass.workspace = true
+serde_json.workspace = true
 tokio.workspace = true
+tokio-tungstenite.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys.workspace = true

@@ -4,7 +4,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use directories::ProjectDirs;
 use gt_core::{
-    AccentPreset, AudioQuality, GpuQualityMode, IntegrationConfig, Language, ListDensity, ThemeMode,
+    AccentPreset, AudioQuality, GlassThemePreset, GpuQualityMode, IntegrationConfig, Language,
+    ListDensity, SavedVisualizerPreset, ThemeMode,
 };
 use serde::{Deserialize, Serialize};
 
@@ -79,11 +80,17 @@ impl AppPaths {
 #[serde(default)]
 pub struct AppConfig {
     pub theme_mode: ThemeMode,
+    /// One-click Glass Studio visual theme preset.
+    pub glass_theme: GlassThemePreset,
     pub accent: AccentPreset,
     /// UI scale factor clamped between `0.80` (80%) and `2.25` (225%).
     pub ui_scale: f32,
     /// Liquid-glass tint strength (`0.0` crystal clear to `1.0` dense frosted).
     pub glass_tint: f32,
+    /// Ambient backdrop orb & gradient intensity (`0.0` calm to `1.5` vivid).
+    pub backdrop_intensity: f32,
+    /// Specular glass rim highlight & inner glow strength (`0.0` matte to `1.8` luminous).
+    pub rim_glow: f32,
     pub reduce_transparency: bool,
     pub reduce_motion: bool,
     /// Dynamically tint liquid glass using the active album/track artwork palette.
@@ -110,6 +117,20 @@ pub struct AppConfig {
     pub gpu_quality: GpuQualityMode,
     /// Opt-in startup update check (disabled by default for privacy).
     pub check_updates_on_startup: bool,
+    /// Last active Visualizer Studio preset ID.
+    pub last_visualizer_preset: String,
+    /// User-saved custom Visualizer Studio presets.
+    pub saved_visualizer_presets: Vec<SavedVisualizerPreset>,
+    /// Automatically load & save per-device Sound Lab / AutoEq profiles when switching audio outputs.
+    pub auto_switch_device_eq: bool,
+    /// Hide GlassTube to the native System Tray when closing the main window instead of quitting.
+    pub close_to_tray: bool,
+    /// Enable the local LAN Phone Web Remote (`/`) and OBS/Twitch Streamer Overlay (`/overlay`).
+    pub remote_enabled: bool,
+    /// TCP port for the LAN Phone Web Remote & OBS Streamer Overlay server (default `17990`).
+    pub remote_port: u16,
+    /// Optional 4–8 character pairing PIN required for Phone Remote WebSocket/command control.
+    pub remote_pin: String,
     pub last_auth_user: String,
     pub last_page_id: Option<String>,
 }
@@ -118,9 +139,12 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             theme_mode: ThemeMode::Dark,
+            glass_theme: GlassThemePreset::FrostedObsidian,
             accent: AccentPreset::TubeCrimson,
             ui_scale: 1.0,
             glass_tint: 0.30,
+            backdrop_intensity: 1.0,
+            rim_glow: 1.0,
             reduce_transparency: false,
             reduce_motion: false,
             dynamic_artwork_colors: true,
@@ -137,6 +161,13 @@ impl Default for AppConfig {
             list_density: ListDensity::Comfortable,
             gpu_quality: GpuQualityMode::Auto,
             check_updates_on_startup: false,
+            last_visualizer_preset: "feedback_dream".to_string(),
+            saved_visualizer_presets: Vec::new(),
+            auto_switch_device_eq: true,
+            close_to_tray: false,
+            remote_enabled: false,
+            remote_port: 17990,
+            remote_pin: String::new(),
             last_auth_user: "0".to_string(),
             last_page_id: None,
         }
@@ -159,10 +190,25 @@ impl AppConfig {
         }
         self.glass_tint = self.glass_tint.clamp(0.0, 1.0);
 
+        if !self.backdrop_intensity.is_finite() {
+            self.backdrop_intensity = 1.0;
+        }
+        self.backdrop_intensity = self.backdrop_intensity.clamp(0.0, 1.5);
+
+        if !self.rim_glow.is_finite() {
+            self.rim_glow = 1.0;
+        }
+        self.rim_glow = self.rim_glow.clamp(0.0, 1.8);
+
         if !self.volume.is_finite() {
             self.volume = 0.85;
         }
         self.volume = self.volume.clamp(0.0, 1.0);
+
+        if self.remote_port < 1024 {
+            self.remote_port = 17990;
+        }
+        self.remote_pin = self.remote_pin.trim().chars().take(12).collect();
 
         if self.last_auth_user.trim().is_empty() {
             self.last_auth_user = "0".to_string();
@@ -222,9 +268,12 @@ mod tests {
 
         let cfg = AppConfig {
             theme_mode: ThemeMode::Light,
+            glass_theme: GlassThemePreset::SynthwaveNeon,
             accent: AccentPreset::VacuumAmber,
             ui_scale: 9.0, // out of bounds -> clamped
             glass_tint: -2.0,
+            backdrop_intensity: 5.0,
+            rim_glow: -1.0,
             volume: 1.5,
             reduce_motion: true,
             ..Default::default()
@@ -233,9 +282,12 @@ mod tests {
 
         let loaded = AppConfig::load(&paths.config_file()).expect("load config");
         assert_eq!(loaded.theme_mode, ThemeMode::Light);
+        assert_eq!(loaded.glass_theme, GlassThemePreset::SynthwaveNeon);
         assert_eq!(loaded.accent, AccentPreset::VacuumAmber);
         assert_eq!(loaded.ui_scale, AppConfig::MAX_SCALE);
         assert_eq!(loaded.glass_tint, 0.0);
+        assert_eq!(loaded.backdrop_intensity, 1.5);
+        assert_eq!(loaded.rim_glow, 0.0);
         assert_eq!(loaded.volume, 1.0);
         assert!(loaded.reduce_motion);
 

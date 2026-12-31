@@ -1,5 +1,8 @@
+mod desktop_lyrics;
+mod mini_player;
 mod playback;
 
+use std::process::{Child, Command};
 use std::sync::Arc;
 use std::sync::mpsc;
 use std::time::Duration;
@@ -14,17 +17,18 @@ use gt_auth::{
 use gt_config::{AppConfig, AppPaths};
 use gt_core::{
     AppCommand, AppEvent, AudioQuality, AuthSession, AuthStatus, DeepLinkAction, IntegrationConfig,
-    IntegrationStatus, MediaItem, MediaKind, PlaybackStatus,
+    IntegrationStatus, MediaItem, MediaKind, PlaybackStatus, RemoteServerStatus, SearchFilter,
 };
 use gt_db::Database;
 use gt_innertube::InnerTubeClient;
 use gt_integrations::{
-    DEFAULT_RELEASE_REPO, DiscordRpcClient, JamIncoming, JamManager, ScrobbleManager,
-    ScrobbleTrack, check_github_release,
+    BusQueueItem, ControlBus, ControlBusCommand, ControlBusSnapshot, DEFAULT_RELEASE_REPO,
+    DiscordRpcClient, JamIncoming, JamManager, RemoteServerHandle, ScrobbleManager, ScrobbleTrack,
+    check_github_release,
 };
 use gt_platform::{
-    InstanceAcquisition, OsMediaController, OsMediaEvent, acquire_or_forward, parse_deep_link,
-    register_url_scheme,
+    InstanceAcquisition, OsMediaController, OsMediaEvent, acquire_or_forward, glasstube_icon_rgba,
+    parse_deep_link, register_url_scheme,
 };
 use gt_ui::{GlassTubeApp, SharedWaker};
 use parking_lot::Mutex;
@@ -35,10 +39,32 @@ use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
 fn main() -> Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+
     // Ephemeral native WebView subprocess mode: exits cleanly right after capturing cookies.
-    if std::env::args().any(|arg| arg == "--auth-webview") {
+    if args.iter().any(|arg| arg == "--auth-webview") {
         if let Err(err) = run_auth_webview_process() {
             eprintln!("GlassTube WebView sign-in failed: {err}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+
+    // Companion subprocess modes: always-on-top Floating Mini-Player & Desktop Floating Lyrics.
+    if let Some(pos) = args.iter().position(|arg| arg == "--mini-player")
+        && let Some(port) = args.get(pos + 1).and_then(|s| s.parse::<u16>().ok())
+    {
+        if let Err(err) = mini_player::run_mini_player_process(port) {
+            eprintln!("GlassTube Mini-Player exited with error: {err}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+    if let Some(pos) = args.iter().position(|arg| arg == "--desktop-lyrics")
+        && let Some(port) = args.get(pos + 1).and_then(|s| s.parse::<u16>().ok())
+    {
+        if let Err(err) = desktop_lyrics::run_desktop_lyrics_process(port) {
+            eprintln!("GlassTube Floating Lyrics exited with error: {err}");
             std::process::exit(1);
         }
         return Ok(());
@@ -114,6 +140,11 @@ fn main() -> Result<()> {
     let initial_precache = config.predictive_precache;
     let initial_quota_mb = config.offline_cache_quota_mb;
     let initial_integrations = config.integrations.clone();
+    let initial_remote = (
+        config.remote_enabled,
+        config.remote_port,
+        config.remote_pin.clone(),
+    );
     let check_updates_startup = config.check_updates_on_startup;
     std::thread::Builder::new()
         .name("gt-runtime".into())
@@ -134,6 +165,7 @@ fn main() -> Result<()> {
                 initial_precache,
                 initial_quota_mb,
                 initial_integrations,
+                initial_remote,
                 check_updates_startup,
                 cli_deep_link,
                 instance_rx,
@@ -152,11 +184,17 @@ fn main() -> Result<()> {
         shared_waker,
     );
 
+    let (iw, ih, irgba) = glasstube_icon_rgba(32);
     let options = Options {
         title: "GlassTube — YouTube Music".into(),
         size: (1220.0, 780.0),
         min_size: Some((860.0, 560.0)),
         title_bar_follows_theme: true,
+        icon: Some(rust_glass::WindowIcon {
+            width: iw,
+            height: ih,
+            rgba: irgba,
+        }),
         ..Default::default()
     };
 
@@ -192,6 +230,7 @@ async fn run_backend_loop(
     initial_precache: bool,
     initial_quota_mb: u64,
     initial_integrations: IntegrationConfig,
+    initial_remote: (bool, u16, String),
     check_updates_startup: bool,
     startup_deep_link: Option<String>,
     instance_rx: Option<mpsc::Receiver<String>>,
@@ -330,14 +369,19 @@ async fn run_backend_loop(
         })
         .expect("failed spawning command bridge thread");
 
-    // Forward deep links from secondary instances directly into AppCommand::OpenDeepLink.
+    // Forward deep links and focus requests from secondary instances into the running app.
     if let Some(inst_rx) = instance_rx {
         let tx_inst = cmd_tx_internal.clone();
         let _ = std::thread::Builder::new()
             .name("gt-instance-bridge".into())
             .spawn(move || {
                 while let Ok(msg) = inst_rx.recv() {
-                    if msg != "FOCUS" && tx_inst.send(AppCommand::OpenDeepLink(msg)).is_err() {
+                    let cmd = if msg == "FOCUS" {
+                        AppCommand::ShowMainWindow
+                    } else {
+                        AppCommand::OpenDeepLink(msg)
+                    };
+                    if tx_inst.send(cmd).is_err() {
                         break;
                     }
                 }
@@ -391,11 +435,155 @@ async fn run_backend_loop(
         }),
     );
 
+    // Milestone 13: Local Companion Control Bus (Floating Mini-Player, Desktop Lyrics & Web Remote).
+    let (control_bus, mut bus_cmd_rx) = match ControlBus::start().await {
+        Ok((bus, rx)) => {
+            info!(
+                port = bus.port(),
+                "started Companion ControlBus WebSocket hub"
+            );
+            (Some(bus), Some(rx))
+        }
+        Err(err) => {
+            warn!("could not start Companion ControlBus: {err}");
+            (None, None)
+        }
+    };
+    let mut mini_player_child: Option<Child> = None;
+    let mut desktop_lyrics_child: Option<Child> = None;
+    let mut lyrics_click_through = false;
+
+    // Milestone 14: Optional Phone LAN Web Remote & OBS Streamer Overlay server.
+    let mut remote_server: Option<RemoteServerHandle> = None;
+    if initial_remote.0
+        && let Some(bus) = &control_bus
+    {
+        match RemoteServerHandle::start(bus.clone(), initial_remote.1, initial_remote.2).await {
+            Ok(handle) => {
+                emit(
+                    &event_tx,
+                    &waker,
+                    AppEvent::RemoteServerUpdated(handle.status.clone()),
+                );
+                remote_server = Some(handle);
+            }
+            Err(err) => {
+                warn!("failed starting LAN Remote server on startup: {err}");
+                emit(
+                    &event_tx,
+                    &waker,
+                    AppEvent::RemoteServerUpdated(RemoteServerStatus {
+                        running: false,
+                        error: Some(err.to_string()),
+                        ..Default::default()
+                    }),
+                );
+            }
+        }
+    }
+
     let mut sleep_ticker = tokio::time::interval(Duration::from_secs(1));
+    let mut bus_ticker = tokio::time::interval(Duration::from_millis(80));
 
     loop {
         tokio::select! {
+            _ = bus_ticker.tick(), if control_bus.is_some() => {
+                if let Some(bus) = &control_bus {
+                    let snap = build_control_bus_snapshot(&playback, lyrics_click_through);
+                    bus.publish(snap).await;
+                }
+            }
+            Some(bus_cmd) = async {
+                match bus_cmd_rx.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                match bus_cmd {
+                    ControlBusCommand::TogglePlayPause => {
+                        playback.toggle_play_pause(current_session.as_ref());
+                    }
+                    ControlBusCommand::NextTrack => {
+                        playback.next_track(current_session.as_ref());
+                    }
+                    ControlBusCommand::PrevTrack => {
+                        playback.prev_track(current_session.as_ref());
+                    }
+                    ControlBusCommand::SeekToMs { position_ms } => {
+                        playback.seek_to_ms(position_ms);
+                    }
+                    ControlBusCommand::SetVolume { volume } => {
+                        playback.set_volume(volume.clamp(0.0, 1.0));
+                    }
+                    ControlBusCommand::ToggleMute => {
+                        playback.toggle_mute();
+                    }
+                    ControlBusCommand::QueueJump { index } => {
+                        playback.queue_jump(index, current_session.as_ref());
+                    }
+                    ControlBusCommand::FocusMainWindow => {
+                        emit(&event_tx, &waker, AppEvent::ShowMainWindow);
+                    }
+                    ControlBusCommand::SetLyricsClickThrough { locked } => {
+                        lyrics_click_through = locked;
+                        if let Some(bus) = &control_bus {
+                            bus.publish(build_control_bus_snapshot(&playback, lyrics_click_through)).await;
+                        }
+                        emit(
+                            &event_tx,
+                            &waker,
+                            AppEvent::CompanionStatusChanged {
+                                mini_player_open: child_is_alive(&mut mini_player_child),
+                                desktop_lyrics_open: child_is_alive(&mut desktop_lyrics_child),
+                                lyrics_click_through,
+                            },
+                        );
+                    }
+                    ControlBusCommand::SearchAndPlay { query } => {
+                        let api = Arc::clone(&innertube);
+                        let tx_internal = cmd_tx_internal.clone();
+                        tokio::spawn(async move {
+                            if let Ok(page) = api.search(&query, SearchFilter::Songs, None).await
+                                && let Some(item) = page
+                                    .shelves
+                                    .into_iter()
+                                    .flat_map(|s| s.items)
+                                    .find(|i| i.video_id.is_some())
+                            {
+                                let _ = tx_internal.send(AppCommand::PlayTrack(item));
+                            }
+                        });
+                    }
+                    ControlBusCommand::SearchQuery { query } => {
+                        let _ = cmd_tx_internal.send(AppCommand::Search {
+                            query,
+                            filter: SearchFilter::All,
+                            continuation: None,
+                        });
+                    }
+                }
+            }
             _ = sleep_ticker.tick() => {
+                // Reap companion child windows if closed directly by the user and sync UI pills.
+                let mini_was = mini_player_child.is_some();
+                let lyrics_was = desktop_lyrics_child.is_some();
+                let mini_alive = child_is_alive(&mut mini_player_child);
+                let lyrics_alive = child_is_alive(&mut desktop_lyrics_child);
+                if mini_was != mini_alive || lyrics_was != lyrics_alive {
+                    if !lyrics_alive {
+                        lyrics_click_through = false;
+                    }
+                    emit(
+                        &event_tx,
+                        &waker,
+                        AppEvent::CompanionStatusChanged {
+                            mini_player_open: mini_alive,
+                            desktop_lyrics_open: lyrics_alive,
+                            lyrics_click_through,
+                        },
+                    );
+                }
+
                 playback.tick_sleep_timer();
                 let current_item = playback.current_media_item().cloned();
                 let snap = playback.current_snapshot().clone();
@@ -471,7 +659,7 @@ async fn run_backend_loop(
                     OsMediaEvent::Previous => playback.prev_track(current_session.as_ref()),
                     OsMediaEvent::Stop => playback.stop_playback(),
                     OsMediaEvent::SeekToMs(ms) => playback.seek_to_ms(ms),
-                    OsMediaEvent::Raise => {}
+                    OsMediaEvent::Raise => emit(&event_tx, &waker, AppEvent::ShowMainWindow),
                 }
             }
             Some(jam_ev) = jam_rx.recv() => {
@@ -1672,9 +1860,510 @@ async fn run_backend_loop(
                     }
                 });
             }
+
+            // --- Milestone 11: A-B Section Loop, Auto-DJ Harmonic Sort & Per-Device AutoEq ---
+            AppCommand::SetAbLoop { start_ms, end_ms } => {
+                playback.set_ab_loop(start_ms, end_ms);
+            }
+            AppCommand::AutoDjSortQueue => {
+                playback.auto_dj_sort_queue();
+            }
+            AppCommand::SetAutoSwitchDeviceEq(enabled) => {
+                playback.auto_switch_device_eq = enabled;
+            }
+
+            // --- Milestone 12: Playlist Importer & Artist Release Radar ---
+            AppCommand::ImportPlaylistResolve { input } => {
+                let client = http.clone();
+                let api = Arc::clone(&innertube);
+                let tx = event_tx.clone();
+                let wk = Arc::clone(&waker);
+                tokio::spawn(async move {
+                    let tx_prog = tx.clone();
+                    let wk_prog = Arc::clone(&wk);
+                    let res = gt_innertube::resolve_playlist_import(
+                        &client,
+                        api,
+                        &input,
+                        move |matched, total, status| {
+                            emit(
+                                &tx_prog,
+                                &wk_prog,
+                                AppEvent::ImportProgress {
+                                    matched,
+                                    total,
+                                    status,
+                                },
+                            );
+                        },
+                    )
+                    .await;
+                    match res {
+                        Ok(preview) => {
+                            let matched_ok =
+                                preview.rows.iter().filter(|r| r.matched.is_some()).count();
+                            let total = preview.rows.len();
+                            emit(&tx, &wk, AppEvent::ImportPreviewReady(preview));
+                            emit(
+                                &tx,
+                                &wk,
+                                AppEvent::Toast {
+                                    message: format!(
+                                        "Matched {matched_ok} of {total} tracks on YouTube Music."
+                                    ),
+                                    is_error: false,
+                                },
+                            );
+                        }
+                        Err(err) => {
+                            emit(
+                                &tx,
+                                &wk,
+                                AppEvent::ImportPreviewReady(gt_core::ImportPreviewState::default()),
+                            );
+                            emit(
+                                &tx,
+                                &wk,
+                                AppEvent::Toast {
+                                    message: err,
+                                    is_error: true,
+                                },
+                            );
+                        }
+                    }
+                });
+            }
+            AppCommand::ImportPlaylistCommit {
+                title,
+                privacy,
+                items,
+                queue_only,
+            } => {
+                let playable: Vec<gt_core::MediaItem> = items
+                    .into_iter()
+                    .filter(|i| i.video_id.is_some())
+                    .collect();
+                if playable.is_empty() {
+                    emit(
+                        &event_tx,
+                        &waker,
+                        AppEvent::Toast {
+                            message: "No matched tracks selected to import.".into(),
+                            is_error: true,
+                        },
+                    );
+                } else if queue_only || current_session.is_none() {
+                    let count = playable.len();
+                    playback.play_track_list(playable, 0, false, current_session.as_ref());
+                    emit(
+                        &event_tx,
+                        &waker,
+                        AppEvent::Toast {
+                            message: format!("Loaded {count} imported tracks into queue."),
+                            is_error: false,
+                        },
+                    );
+                } else {
+                    let api = Arc::clone(&innertube);
+                    let tx = event_tx.clone();
+                    let wk = Arc::clone(&waker);
+                    let video_ids: Vec<String> = playable
+                        .iter()
+                        .filter_map(|i| i.video_id.clone())
+                        .collect();
+                    let pl_title = if title.trim().is_empty() {
+                        "Imported Playlist".to_string()
+                    } else {
+                        title.trim().to_string()
+                    };
+                    tokio::spawn(async move {
+                        let initial_batch: Vec<String> =
+                            video_ids.iter().take(40).cloned().collect();
+                        match api
+                            .create_playlist(
+                                &pl_title,
+                                "Imported with GlassTube",
+                                privacy,
+                                &initial_batch,
+                            )
+                            .await
+                        {
+                            Ok(pl_id) => {
+                                if video_ids.len() > 40 {
+                                    for chunk in video_ids[40..].chunks(40) {
+                                        let _ = api.add_to_playlist(&pl_id, chunk).await;
+                                    }
+                                }
+                                if let Ok(feed) =
+                                    api.browse_library(gt_core::LibraryTab::Playlists, None).await
+                                {
+                                    emit(
+                                        &tx,
+                                        &wk,
+                                        AppEvent::LibraryLoaded {
+                                            tab: gt_core::LibraryTab::Playlists,
+                                            page: feed,
+                                            append: false,
+                                        },
+                                    );
+                                }
+                                emit(
+                                    &tx,
+                                    &wk,
+                                    AppEvent::Toast {
+                                        message: format!(
+                                            "Created \"{pl_title}\" with {} tracks on YouTube Music!",
+                                            video_ids.len()
+                                        ),
+                                        is_error: false,
+                                    },
+                                );
+                            }
+                            Err(err) => {
+                                emit(
+                                    &tx,
+                                    &wk,
+                                    AppEvent::Toast {
+                                        message: format!("Playlist import failed: {err}"),
+                                        is_error: true,
+                                    },
+                                );
+                            }
+                        }
+                    });
+                }
+            }
+            AppCommand::LoadReleaseRadar { force_refresh } => {
+                let api = Arc::clone(&innertube);
+                let db_opt = db.clone();
+                let signed_in = current_session.is_some();
+                let tx = event_tx.clone();
+                let wk = Arc::clone(&waker);
+                tokio::spawn(async move {
+                    if !force_refresh
+                        && let Some(db) = &db_opt
+                        && let Ok(Some(cached)) = db.load_release_radar(21_600).await
+                    {
+                        emit(&tx, &wk, AppEvent::ReleaseRadarLoaded(Some(cached)));
+                        return;
+                    }
+
+                    let mut subscribed: Vec<(String, Option<String>)> = Vec::new();
+                    if signed_in
+                        && let Ok(artists_feed) =
+                            api.browse_library(gt_core::LibraryTab::Artists, None).await
+                    {
+                        for shelf in artists_feed.shelves {
+                            for item in shelf.items {
+                                let bid = item
+                                    .browse_id
+                                    .or(item.artist_browse_id)
+                                    .filter(|b| b.starts_with("UC"));
+                                subscribed.push((item.title, bid));
+                            }
+                        }
+                    }
+
+                    let top_names = if let Some(db) = &db_opt {
+                        db.top_listened_artists(8).await.unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+
+                    let radar = gt_innertube::build_release_radar(api, subscribed, top_names).await;
+                    if let (Some(shelf), Some(db)) = (&radar, &db_opt) {
+                        let _ = db.save_release_radar(shelf).await;
+                    }
+                    emit(&tx, &wk, AppEvent::ReleaseRadarLoaded(radar));
+                });
+            }
+
+            // --- Milestone 13: System Tray, Floating Mini-Player & Desktop Floating Lyrics ---
+            AppCommand::ToggleMiniPlayer => {
+                if child_is_alive(&mut mini_player_child) {
+                    kill_child(&mut mini_player_child);
+                } else if let Some(bus) = &control_bus {
+                    match spawn_companion("--mini-player", bus.port()) {
+                        Ok(child) => {
+                            mini_player_child = Some(child);
+                            bus.publish(build_control_bus_snapshot(&playback, lyrics_click_through))
+                                .await;
+                        }
+                        Err(err) => {
+                            emit(
+                                &event_tx,
+                                &waker,
+                                AppEvent::Toast {
+                                    message: format!("Could not open Floating Mini-Player: {err}"),
+                                    is_error: true,
+                                },
+                            );
+                        }
+                    }
+                }
+                emit(
+                    &event_tx,
+                    &waker,
+                    AppEvent::CompanionStatusChanged {
+                        mini_player_open: child_is_alive(&mut mini_player_child),
+                        desktop_lyrics_open: child_is_alive(&mut desktop_lyrics_child),
+                        lyrics_click_through,
+                    },
+                );
+            }
+            AppCommand::ToggleDesktopLyrics => {
+                if child_is_alive(&mut desktop_lyrics_child) {
+                    kill_child(&mut desktop_lyrics_child);
+                    lyrics_click_through = false;
+                } else if let Some(bus) = &control_bus {
+                    match spawn_companion("--desktop-lyrics", bus.port()) {
+                        Ok(child) => {
+                            desktop_lyrics_child = Some(child);
+                            bus.publish(build_control_bus_snapshot(&playback, lyrics_click_through))
+                                .await;
+                        }
+                        Err(err) => {
+                            emit(
+                                &event_tx,
+                                &waker,
+                                AppEvent::Toast {
+                                    message: format!(
+                                        "Could not open Desktop Floating Lyrics: {err}"
+                                    ),
+                                    is_error: true,
+                                },
+                            );
+                        }
+                    }
+                }
+                emit(
+                    &event_tx,
+                    &waker,
+                    AppEvent::CompanionStatusChanged {
+                        mini_player_open: child_is_alive(&mut mini_player_child),
+                        desktop_lyrics_open: child_is_alive(&mut desktop_lyrics_child),
+                        lyrics_click_through,
+                    },
+                );
+            }
+            AppCommand::ToggleLyricsClickThrough => {
+                lyrics_click_through = !lyrics_click_through;
+                if let Some(bus) = &control_bus {
+                    bus.publish(build_control_bus_snapshot(&playback, lyrics_click_through))
+                        .await;
+                }
+                emit(
+                    &event_tx,
+                    &waker,
+                    AppEvent::CompanionStatusChanged {
+                        mini_player_open: child_is_alive(&mut mini_player_child),
+                        desktop_lyrics_open: child_is_alive(&mut desktop_lyrics_child),
+                        lyrics_click_through,
+                    },
+                );
+                emit(
+                    &event_tx,
+                    &waker,
+                    AppEvent::Toast {
+                        message: if lyrics_click_through {
+                            "Floating Lyrics locked (click-through). Unlock anytime from Tray or Settings."
+                                .into()
+                        } else {
+                            "Floating Lyrics unlocked for dragging.".into()
+                        },
+                        is_error: false,
+                    },
+                );
+            }
+            AppCommand::ShowMainWindow => {
+                emit(&event_tx, &waker, AppEvent::ShowMainWindow);
+            }
+            AppCommand::QuitApp => {
+                if let Some(srv) = remote_server.take() {
+                    srv.stop();
+                }
+                kill_child(&mut mini_player_child);
+                kill_child(&mut desktop_lyrics_child);
+                emit(&event_tx, &waker, AppEvent::ForceQuit);
+                break;
+            }
+
+            // --- Milestone 14: Phone LAN Web Remote & OBS Streamer Overlay ---
+            AppCommand::SetRemoteServer { enabled, port, pin } => {
+                if let Some(srv) = remote_server.take() {
+                    srv.stop();
+                }
+                if enabled {
+                    if let Some(bus) = &control_bus {
+                        match RemoteServerHandle::start(bus.clone(), port, pin).await {
+                            Ok(handle) => {
+                                let status = handle.status.clone();
+                                let url = status.remote_url.clone();
+                                remote_server = Some(handle);
+                                emit(&event_tx, &waker, AppEvent::RemoteServerUpdated(status));
+                                emit(
+                                    &event_tx,
+                                    &waker,
+                                    AppEvent::Toast {
+                                        message: format!("LAN Remote & OBS Overlay live at {url}"),
+                                        is_error: false,
+                                    },
+                                );
+                            }
+                            Err(err) => {
+                                emit(
+                                    &event_tx,
+                                    &waker,
+                                    AppEvent::RemoteServerUpdated(RemoteServerStatus {
+                                        running: false,
+                                        error: Some(err.to_string()),
+                                        ..Default::default()
+                                    }),
+                                );
+                                emit(
+                                    &event_tx,
+                                    &waker,
+                                    AppEvent::Toast {
+                                        message: format!("Could not start LAN Remote: {err}"),
+                                        is_error: true,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                } else {
+                    emit(
+                        &event_tx,
+                        &waker,
+                        AppEvent::RemoteServerUpdated(RemoteServerStatus::default()),
+                    );
+                }
+            }
                 }
             }
         }
+    }
+
+    if let Some(srv) = remote_server.take() {
+        srv.stop();
+    }
+    kill_child(&mut mini_player_child);
+    kill_child(&mut desktop_lyrics_child);
+}
+
+fn spawn_companion(flag: &str, ws_port: u16) -> std::io::Result<Child> {
+    let exe = std::env::current_exe()?;
+    Command::new(exe).arg(flag).arg(ws_port.to_string()).spawn()
+}
+
+fn child_is_alive(slot: &mut Option<Child>) -> bool {
+    let Some(child) = slot.as_mut() else {
+        return false;
+    };
+    match child.try_wait() {
+        Ok(Some(_)) => {
+            *slot = None;
+            false
+        }
+        Ok(None) => true,
+        Err(_) => {
+            *slot = None;
+            false
+        }
+    }
+}
+
+fn kill_child(slot: &mut Option<Child>) {
+    if let Some(mut child) = slot.take() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+fn build_control_bus_snapshot(
+    playback: &PlaybackController,
+    lyrics_click_through: bool,
+) -> ControlBusSnapshot {
+    let snap = playback.current_snapshot();
+    let cur = playback.current_media_item();
+    let mut bands = [0.0f32; 32];
+    for (i, dst) in bands.iter_mut().enumerate() {
+        let a = playback.last_telemetry.bands[i * 2];
+        let b = playback.last_telemetry.bands[i * 2 + 1];
+        *dst = ((a + b) * 0.5).clamp(0.0, 1.0);
+    }
+
+    let (lyric_current, lyric_next) = if let Some(doc) = &playback.current_lyrics {
+        if doc.is_instrumental {
+            (Some("♪ Instrumental ♪".to_string()), None)
+        } else if let Some(idx) = doc.active_line_index(snap.position_ms) {
+            let cur_txt = doc
+                .lines
+                .get(idx)
+                .map(|l| l.text.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let next_txt = doc
+                .lines
+                .get(idx + 1)
+                .map(|l| l.text.trim().to_string())
+                .filter(|s| !s.is_empty());
+            (cur_txt, next_txt)
+        } else {
+            let first = doc
+                .lines
+                .first()
+                .map(|l| l.text.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let second = doc
+                .lines
+                .get(1)
+                .map(|l| l.text.trim().to_string())
+                .filter(|s| !s.is_empty());
+            (first, second)
+        }
+    } else {
+        (None, None)
+    };
+
+    let cur_idx = playback.queue.current_index;
+    let queue_items: Vec<BusQueueItem> = playback
+        .queue
+        .items
+        .iter()
+        .enumerate()
+        .take(30)
+        .map(|(index, q)| BusQueueItem {
+            index,
+            title: q.item.title.clone(),
+            subtitle: q.item.subtitle.clone(),
+            thumbnail_url: q.item.thumbnail_url.clone(),
+            is_current: cur_idx == Some(index),
+        })
+        .collect();
+
+    ControlBusSnapshot {
+        title: cur
+            .map(|c| c.title.clone())
+            .unwrap_or_else(|| "Nothing Playing".to_string()),
+        artist: cur
+            .map(|c| c.subtitle.clone())
+            .unwrap_or_else(|| "GlassTube".to_string()),
+        album: String::new(),
+        video_id: cur.and_then(|c| c.video_id.clone()),
+        thumbnail_url: cur.and_then(|c| c.thumbnail_url.clone()),
+        is_playing: snap.status == PlaybackStatus::Playing,
+        position_ms: snap.position_ms,
+        duration_ms: snap.duration_ms,
+        volume: playback.volume,
+        muted: snap.muted,
+        accent_rgb: [0.95, 0.22, 0.30],
+        secondary_rgb: [0.58, 0.12, 0.42],
+        bands,
+        bpm: playback.last_telemetry.estimated_bpm,
+        lyric_current,
+        lyric_next,
+        lyrics_click_through,
+        queue: queue_items,
     }
 }
 

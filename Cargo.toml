@@ -16,15 +16,16 @@ members = [
     "crates/gt-local",
     "crates/gt-platform",
     "crates/gt-integrations",
+    "crates/gt-visualizer",
     "crates/gt-ui",
     "crates/gt-app",
     "crates/gt-tests",
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
-rust-version = "1.90"
+rust-version = "1.92"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/albatrossSKY/glasstube"
 homepage = "https://github.com/albatrossSKY/glasstube"
@@ -46,6 +47,7 @@ gt-video = { path = "crates/gt-video" }
 gt-local = { path = "crates/gt-local" }
 gt-platform = { path = "crates/gt-platform" }
 gt-integrations = { path = "crates/gt-integrations" }
+gt-visualizer = { path = "crates/gt-visualizer" }
 gt-ui = { path = "crates/gt-ui" }
 
 anyhow = "1"
@@ -59,6 +61,7 @@ keyring = "3.6"
 lofty = "0.22"
 md-5 = "0.10"
 parking_lot = "0.12"
+qrcode = { version = "0.14", default-features = false }
 rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls-webpki-roots", "gzip", "cookies"] }
 rtrb = "0.3"

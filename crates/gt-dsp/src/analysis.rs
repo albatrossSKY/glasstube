@@ -228,6 +228,129 @@ impl AutoMixBlender {
     }
 }
 
+/// Parses a Camelot Wheel code (`"1A"`..`"12B"`) into `(hour 1..=12, mode 'A'|'B')`.
+pub fn parse_camelot(code: &str) -> Option<(u8, char)> {
+    let s = code.trim();
+    if s.len() < 2 {
+        return None;
+    }
+    let mode = s.chars().last()?.to_ascii_uppercase();
+    if mode != 'A' && mode != 'B' {
+        return None;
+    }
+    let hour: u8 = s[..s.len() - 1].parse().ok()?;
+    if (1..=12).contains(&hour) {
+        Some((hour, mode))
+    } else {
+        None
+    }
+}
+
+/// Computes Camelot Wheel harmonic distance between two musical keys (`0` = identical, `1` = ideal
+/// DJ transition: ±1 wheel step or relative major/minor A↔B, up to `7` = maximum clash).
+pub fn camelot_distance(a: &str, b: &str) -> u32 {
+    let (Some((ha, ma)), Some((hb, mb))) = (parse_camelot(a), parse_camelot(b)) else {
+        return 4;
+    };
+    let raw_diff = (ha as i32 - hb as i32).abs();
+    let wheel_dist = raw_diff.min(12 - raw_diff) as u32;
+    let mode_diff = u32::from(ma != mb);
+    wheel_dist + mode_diff
+}
+
+/// Computes combined harmonic + tempo transition cost between two analyzed tracks (lower is smoother).
+/// Recognizes half-time / double-time BPM matches (e.g., 85 BPM ↔ 170 BPM) cleanly.
+pub fn harmonic_transition_cost(a: Option<&TrackAnalysis>, b: Option<&TrackAnalysis>) -> f32 {
+    let (Some(ta), Some(tb)) = (a, b) else {
+        return 25.0; // Unanalyzed tracks fall neutrally behind known harmonic matches
+    };
+
+    let key_cost = match (ta.camelot_key.as_deref(), tb.camelot_key.as_deref()) {
+        (Some(ka), Some(kb)) => camelot_distance(ka, kb) as f32 * 8.5,
+        _ => 18.0,
+    };
+
+    let bpm_cost = match (ta.bpm, tb.bpm) {
+        (Some(ba), Some(bb)) if ba > 1.0 && bb > 1.0 => {
+            let direct = (ba - bb).abs();
+            let half = (ba - bb * 0.5).abs() + 4.0;
+            let double = (ba - bb * 2.0).abs() + 4.0;
+            direct.min(half).min(double) * 0.85
+        }
+        _ => 12.0,
+    };
+
+    let energy_cost = (ta.energy - tb.energy).abs() * 6.0;
+    key_cost + bpm_cost + energy_cost
+}
+
+/// Computes a smooth Auto-DJ harmonic ordering (indices into `candidates`) starting from optional
+/// `anchor` (the currently playing track's analysis) using greedy nearest-neighbor harmonic chaining.
+pub fn sort_harmonic_indices(
+    anchor: Option<&TrackAnalysis>,
+    candidates: &[Option<TrackAnalysis>],
+) -> Vec<usize> {
+    let n = candidates.len();
+    if n <= 1 {
+        return (0..n).collect();
+    }
+
+    let mut remaining: Vec<usize> = (0..n).collect();
+    let mut ordered = Vec::with_capacity(n);
+
+    // If we have no anchor yet, pick the analyzed track with the lowest BPM to start a smooth energy ramp.
+    let mut current_analysis: Option<TrackAnalysis> = anchor.cloned();
+    if current_analysis.is_none()
+        && let Some((pos, &idx)) = remaining
+            .iter()
+            .enumerate()
+            .filter_map(|(pos, &idx)| {
+                candidates[idx]
+                    .as_ref()
+                    .and_then(|a| a.bpm.map(|b| (pos, idx, b)))
+            })
+            .min_by(|x, y| x.2.total_cmp(&y.2))
+            .map(|(p, i, _)| (p, &remaining[p]).1 == &i)
+            .and_then(|_| {
+                remaining.iter().enumerate().min_by(|(_, a), (_, b)| {
+                    let ba = candidates[**a]
+                        .as_ref()
+                        .and_then(|t| t.bpm)
+                        .unwrap_or(f32::MAX);
+                    let bb = candidates[**b]
+                        .as_ref()
+                        .and_then(|t| t.bpm)
+                        .unwrap_or(f32::MAX);
+                    ba.total_cmp(&bb)
+                })
+            })
+    {
+        ordered.push(idx);
+        current_analysis = candidates[idx].clone();
+        remaining.remove(pos);
+    }
+
+    while !remaining.is_empty() {
+        let mut best_pos = 0usize;
+        let mut best_cost = f32::MAX;
+        for (pos, &cand_idx) in remaining.iter().enumerate() {
+            let cost =
+                harmonic_transition_cost(current_analysis.as_ref(), candidates[cand_idx].as_ref());
+            if cost < best_cost {
+                best_cost = cost;
+                best_pos = pos;
+            }
+        }
+        let chosen = remaining.remove(best_pos);
+        ordered.push(chosen);
+        if candidates[chosen].is_some() {
+            current_analysis = candidates[chosen].clone();
+        }
+    }
+
+    ordered
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -262,5 +385,44 @@ mod tests {
         assert!((bpm - 120.0).abs() <= 3.0, "expected ~120 BPM, got {bpm}");
         assert!(res.camelot_key.is_some());
         assert!(res.energy > 0.05);
+    }
+
+    #[test]
+    fn camelot_wheel_and_auto_dj_harmonic_sort_order_tracks_smoothly() {
+        assert_eq!(camelot_distance("8A", "8A"), 0);
+        assert_eq!(camelot_distance("8A", "9A"), 1);
+        assert_eq!(camelot_distance("12A", "1A"), 1);
+        assert_eq!(camelot_distance("8A", "8B"), 1);
+        assert_eq!(camelot_distance("8A", "2A"), 6);
+
+        let anchor = TrackAnalysis {
+            bpm: Some(120.0),
+            camelot_key: Some("8A".into()),
+            musical_key: Some("A Minor".into()),
+            energy: 0.5,
+        };
+        let candidates = vec![
+            Some(TrackAnalysis {
+                bpm: Some(140.0),
+                camelot_key: Some("2B".into()), // clash! should go last
+                musical_key: Some("F# Major".into()),
+                energy: 0.8,
+            }),
+            Some(TrackAnalysis {
+                bpm: Some(124.0),
+                camelot_key: Some("9A".into()), // +1 Camelot, +4 BPM -> second!
+                musical_key: Some("E Minor".into()),
+                energy: 0.6,
+            }),
+            Some(TrackAnalysis {
+                bpm: Some(121.0),
+                camelot_key: Some("8A".into()), // exact key, +1 BPM -> first!
+                musical_key: Some("A Minor".into()),
+                energy: 0.52,
+            }),
+        ];
+
+        let order = sort_harmonic_indices(Some(&anchor), &candidates);
+        assert_eq!(order, vec![2, 1, 0]);
     }
 }

@@ -47,6 +47,7 @@ impl Language {
             (Language::En, NavSection::Search) => "Search",
             (Language::En, NavSection::Library) => "Library",
             (Language::En, NavSection::SoundLab) => "Sound Lab",
+            (Language::En, NavSection::Visualizer) => "Visualizer",
             (Language::En, NavSection::Recap) => "Recap",
             (Language::En, NavSection::Settings) => "Settings",
 
@@ -55,6 +56,7 @@ impl Language {
             (Language::Es, NavSection::Search) => "Buscar",
             (Language::Es, NavSection::Library) => "Biblioteca",
             (Language::Es, NavSection::SoundLab) => "Laboratorio",
+            (Language::Es, NavSection::Visualizer) => "Visualizador",
             (Language::Es, NavSection::Recap) => "Resumen",
             (Language::Es, NavSection::Settings) => "Ajustes",
 
@@ -63,6 +65,7 @@ impl Language {
             (Language::Fr, NavSection::Search) => "Rechercher",
             (Language::Fr, NavSection::Library) => "Bibliothèque",
             (Language::Fr, NavSection::SoundLab) => "Labo Son",
+            (Language::Fr, NavSection::Visualizer) => "Visualiseur",
             (Language::Fr, NavSection::Recap) => "Bilan",
             (Language::Fr, NavSection::Settings) => "Paramètres",
 
@@ -71,6 +74,7 @@ impl Language {
             (Language::De, NavSection::Search) => "Suche",
             (Language::De, NavSection::Library) => "Mediathek",
             (Language::De, NavSection::SoundLab) => "Sound-Lab",
+            (Language::De, NavSection::Visualizer) => "Visualizer",
             (Language::De, NavSection::Recap) => "Rückblick",
             (Language::De, NavSection::Settings) => "Einstellungen",
 
@@ -79,6 +83,7 @@ impl Language {
             (Language::Ja, NavSection::Search) => "検索",
             (Language::Ja, NavSection::Library) => "ライブラリ",
             (Language::Ja, NavSection::SoundLab) => "サウンドラボ",
+            (Language::Ja, NavSection::Visualizer) => "ビジュアライザー",
             (Language::Ja, NavSection::Recap) => "リキャップ",
             (Language::Ja, NavSection::Settings) => "設定",
 
@@ -87,6 +92,7 @@ impl Language {
             (Language::Ko, NavSection::Search) => "검색",
             (Language::Ko, NavSection::Library) => "보관함",
             (Language::Ko, NavSection::SoundLab) => "사운드 랩",
+            (Language::Ko, NavSection::Visualizer) => "비주얼라이저",
             (Language::Ko, NavSection::Recap) => "리캡",
             (Language::Ko, NavSection::Settings) => "설정",
 
@@ -95,6 +101,7 @@ impl Language {
             (Language::PtBr, NavSection::Search) => "Pesquisar",
             (Language::PtBr, NavSection::Library) => "Biblioteca",
             (Language::PtBr, NavSection::SoundLab) => "Som & DSP",
+            (Language::PtBr, NavSection::Visualizer) => "Visualizador",
             (Language::PtBr, NavSection::Recap) => "Resumo",
             (Language::PtBr, NavSection::Settings) => "Configurações",
         }

@@ -1,6 +1,6 @@
 use gt_core::{
-    AccentPreset, AppCommand, AudioQuality, AuthStatus, GpuQualityMode, Language, LikeRating,
-    ListDensity, NavSection, PlaybackStatus, PlaylistPrivacy, SearchFilter, ThemeMode,
+    AccentPreset, AppCommand, AudioQuality, AuthStatus, GlassThemePreset, GpuQualityMode, Language,
+    LikeRating, ListDensity, NavSection, PlaybackStatus, PlaylistPrivacy, SearchFilter, ThemeMode,
 };
 use gt_platform::CUSTOM_TITLE_BAR_HEIGHT;
 use rust_glass::context::Order;
@@ -10,6 +10,7 @@ use rust_glass::prelude::*;
 use crate::GlassTubeApp;
 use crate::artwork::draw_artwork;
 use crate::command_palette::show_command_palette;
+use crate::context_menu::show_context_menu;
 use crate::detail::show_detail_page;
 use crate::immersive::show_immersive_overlay;
 use crate::local_views::{
@@ -19,6 +20,7 @@ use crate::media::{show_full_text_tooltip, show_mood_chips, show_shelf, truncate
 use crate::queue_drawer::{show_queue_drawer, show_signal_popover};
 use crate::recap::show_recap_page;
 use crate::sound_lab::show_sound_lab_page;
+use crate::visualizer_studio::{show_visualizer_cinema, show_visualizer_studio_view};
 
 const NARROW_BREAKPOINT: f32 = 740.0;
 const SIDEBAR_WIDTH: f32 = 228.0;
@@ -111,6 +113,16 @@ pub fn show_glass_title_bar(app: &mut GlassTubeApp, ctx: &mut Context) {
 pub fn show_main_shell(app: &mut GlassTubeApp, ctx: &mut Context) {
     handle_global_modifier_shortcuts(app, ctx);
 
+    // True Full-Screen Cinema Visualizer Mode covers 100% of the screen with auto-hiding HUD.
+    if app.visualizer_studio.cinema_fullscreen {
+        show_visualizer_cinema(app, ctx);
+        if app.show_command_palette {
+            show_command_palette(app, ctx);
+        }
+        handle_single_key_shortcuts(app, ctx);
+        return;
+    }
+
     let screen = ctx.screen;
     let narrow = screen.width() < NARROW_BREAKPOINT;
 
@@ -169,26 +181,39 @@ pub fn show_main_shell(app: &mut GlassTubeApp, ctx: &mut Context) {
             (content, PLAYER_BAR_HEIGHT + 34.0)
         };
 
-        region(ctx, "main_page", main_rect.shrink2(vec2(20.0, 0.0)), |ui| {
-            ScrollArea::new()
-                .id("main_page_scroll")
-                .insets(22.0, bottom_inset)
-                .show(ui, |ui| {
-                    if app.has_open_detail() {
-                        show_detail_page(app, ui);
-                    } else {
-                        match app.active_nav {
-                            NavSection::Home => show_home_page(app, ui),
-                            NavSection::Explore => show_explore_page(app, ui),
-                            NavSection::Search => show_search_page(app, ui),
-                            NavSection::Library => show_library_page(app, ui),
-                            NavSection::SoundLab => show_sound_lab_page(app, ui),
-                            NavSection::Recap => show_recap_page(app, ui),
-                            NavSection::Settings => show_settings_page(app, ui),
+        if !app.has_open_detail() && app.active_nav == NavSection::Visualizer {
+            let studio_rect = Rect {
+                min: vec2(if narrow { pad } else { main_rect.min.x }, content_top),
+                max: vec2(
+                    (main_rect.max.x - pad).max(pad + 260.0),
+                    (player_rect.min.y - pad - if narrow { 56.0 } else { 0.0 })
+                        .max(content_top + 220.0),
+                ),
+            };
+            show_visualizer_studio_view(app, ctx, studio_rect);
+        } else {
+            region(ctx, "main_page", main_rect.shrink2(vec2(20.0, 0.0)), |ui| {
+                ScrollArea::new()
+                    .id("main_page_scroll")
+                    .insets(22.0, bottom_inset)
+                    .show(ui, |ui| {
+                        if app.has_open_detail() {
+                            show_detail_page(app, ui);
+                        } else {
+                            match app.active_nav {
+                                NavSection::Home => show_home_page(app, ui),
+                                NavSection::Explore => show_explore_page(app, ui),
+                                NavSection::Search => show_search_page(app, ui),
+                                NavSection::Library => show_library_page(app, ui),
+                                NavSection::SoundLab => show_sound_lab_page(app, ui),
+                                NavSection::Visualizer => {}
+                                NavSection::Recap => show_recap_page(app, ui),
+                                NavSection::Settings => show_settings_page(app, ui),
+                            }
                         }
-                    }
-                });
-        });
+                    });
+            });
+        }
     }
 
     if app.show_queue {
@@ -218,6 +243,7 @@ pub fn show_main_shell(app: &mut GlassTubeApp, ctx: &mut Context) {
             (Icon::Search, lang.nav_label(NavSection::Search)),
             (Icon::Music, lang.nav_label(NavSection::Library)),
             (Icon::Sliders, lang.nav_label(NavSection::SoundLab)),
+            (Icon::Palette, lang.nav_label(NavSection::Visualizer)),
             (Icon::Star, lang.nav_label(NavSection::Recap)),
             (Icon::Gear, lang.nav_label(NavSection::Settings)),
         ];
@@ -231,6 +257,10 @@ pub fn show_main_shell(app: &mut GlassTubeApp, ctx: &mut Context) {
     }
 
     show_player_bar(app, ctx, player_rect);
+
+    if app.context_menu.is_some() {
+        show_context_menu(app, ctx);
+    }
 
     if app.show_command_palette {
         show_command_palette(app, ctx);
@@ -271,8 +301,11 @@ fn handle_global_modifier_shortcuts(app: &mut GlassTubeApp, ctx: &mut Context) {
             }
             return;
         }
-        // Full keyboard-only section navigation: Alt+1 through Alt+7.
-        for (i, ch) in ['1', '2', '3', '4', '5', '6', '7'].into_iter().enumerate() {
+        // Full keyboard-only section navigation: Alt+1 through Alt+8.
+        for (i, ch) in ['1', '2', '3', '4', '5', '6', '7', '8']
+            .into_iter()
+            .enumerate()
+        {
             if ctx.input.take_key(Key::Char(ch)) {
                 app.navigate_to(NavSection::from_index(i));
                 return;
@@ -314,12 +347,52 @@ fn handle_single_key_shortcuts(app: &mut GlassTubeApp, ctx: &mut Context) {
         app.show_queue = !app.show_queue;
     } else if ctx.input.take_key(Key::Char('l')) || ctx.input.take_key(Key::Char('f')) {
         app.show_immersive = !app.show_immersive;
+    } else if ctx.input.take_key(Key::Char('v')) {
+        if app.active_nav == NavSection::Visualizer && !app.has_open_detail() {
+            let next = !app.visualizer_studio.cinema_fullscreen;
+            app.set_visualizer_fullscreen(next);
+        } else {
+            app.show_immersive = false;
+            app.navigate_to(NavSection::Visualizer);
+        }
     } else if ctx.input.take_key(Key::Right) && app.playback.duration_ms > 0 {
         let next = (app.playback.position_ms + 5_000).min(app.playback.duration_ms);
         app.send_command(AppCommand::SeekToMs(next));
     } else if ctx.input.take_key(Key::Left) && app.playback.duration_ms > 0 {
         let prev = app.playback.position_ms.saturating_sub(5_000);
         app.send_command(AppCommand::SeekToMs(prev));
+    } else if !app.visualizer_studio.cinema_fullscreen
+        && app.playback.duration_ms > 0
+        && ctx.input.take_key(Key::Char('['))
+    {
+        // Set A-loop start marker (or clear if a complete A-B loop is already active)
+        if app.playback.ab_loop_start_ms.is_some() && app.playback.ab_loop_end_ms.is_some() {
+            app.send_command(AppCommand::SetAbLoop {
+                start_ms: None,
+                end_ms: None,
+            });
+        } else {
+            let cur = app.playback.position_ms;
+            let end = app.playback.ab_loop_end_ms.filter(|&b| b > cur + 250);
+            app.send_command(AppCommand::SetAbLoop {
+                start_ms: Some(cur),
+                end_ms: end,
+            });
+        }
+    } else if !app.visualizer_studio.cinema_fullscreen
+        && app.playback.duration_ms > 0
+        && ctx.input.take_key(Key::Char(']'))
+    {
+        let cur = app.playback.position_ms;
+        let start = app
+            .playback
+            .ab_loop_start_ms
+            .unwrap_or(0)
+            .min(cur.saturating_sub(500));
+        app.send_command(AppCommand::SetAbLoop {
+            start_ms: Some(start),
+            end_ms: Some(cur.max(start + 500)),
+        });
     }
 }
 
@@ -357,6 +430,7 @@ fn show_sidebar(app: &mut GlassTubeApp, ctx: &mut Context, side_rect: Rect) {
                 (Icon::Search, lang.nav_label(NavSection::Search)),
                 (Icon::Music, lang.nav_label(NavSection::Library)),
                 (Icon::Sliders, lang.nav_label(NavSection::SoundLab)),
+                (Icon::Palette, lang.nav_label(NavSection::Visualizer)),
                 (Icon::Star, lang.nav_label(NavSection::Recap)),
                 (Icon::Gear, lang.nav_label(NavSection::Settings)),
             ];
@@ -537,25 +611,125 @@ fn show_player_bar(app: &mut GlassTubeApp, ctx: &mut Context, bar_rect: Rect) {
                             show_full_text_tooltip(ui, &t_r, &full_title);
                         }
                         ui.spacer();
-                        if bar_rect.width() >= 620.0 {
-                            ui.caption(&format!(
-                                "{} / {}",
-                                format_ms(display_pos_ms),
-                                format_ms(dur_ms)
-                            ));
+                        // Clickable compact A-B Loop indicator pill when loop markers are active
+                        if (app.playback.ab_loop_start_ms.is_some()
+                            || app.playback.ab_loop_end_ms.is_some())
+                            && bar_rect.width() >= 760.0
+                        {
+                            let a_str = app
+                                .playback
+                                .ab_loop_start_ms
+                                .map(format_ms)
+                                .unwrap_or_else(|| "0:00".into());
+                            let b_str = app
+                                .playback
+                                .ab_loop_end_ms
+                                .map(format_ms)
+                                .unwrap_or_else(|| "…".into());
+                            let ab_label = format!("A–B {a_str}–{b_str} ×");
+                            let ab_r = player_badge_pill(ui, "ab_loop_pill", &ab_label, true);
+                            show_full_text_tooltip(ui, &ab_r, "Click to clear A–B section loop");
+                            if ab_r.clicked() {
+                                app.send_command(AppCommand::SetAbLoop {
+                                    start_ms: None,
+                                    end_ms: None,
+                                });
+                            }
+                            ui.space(6.0);
+                        }
+                        // Quick Podcast/Mix speed cycle pill when speed != 1.0 or long-form track (>= 10 min)
+                        if ((app.sound_lab.speed - 1.0).abs() > 0.02 || dur_ms >= 600_000)
+                            && bar_rect.width() >= 720.0
+                        {
+                            let spd_label = format!("{:.2}×", app.sound_lab.speed)
+                                .replace(".00×", "×")
+                                .replace(".50×", ".5×");
+                            let spd_r =
+                                player_badge_pill(ui, "speed_cycle_pill", &spd_label, false);
+                            show_full_text_tooltip(
+                                ui,
+                                &spd_r,
+                                "Cycle playback speed (1× → 1.25× → 1.5× → 2×)",
+                            );
+                            if spd_r.clicked() {
+                                let next_spd = if app.sound_lab.speed < 1.15 {
+                                    1.25
+                                } else if app.sound_lab.speed < 1.40 {
+                                    1.5
+                                } else if app.sound_lab.speed < 1.85 {
+                                    2.0
+                                } else {
+                                    1.0
+                                };
+                                app.sound_lab.speed = next_spd;
+                                app.sound_lab.preserve_pitch = (next_spd - 1.0).abs() > 0.02;
+                                app.push_sound_lab();
+                            }
                         }
                     });
                     if bar_rect.width() >= 560.0 {
-                        let s_r = ui.caption(&track_sub);
-                        if !full_sub.is_empty() {
-                            show_full_text_tooltip(ui, &s_r, &full_sub);
-                        }
+                        ui.horizontal(|ui| {
+                            let s_r = ui.caption(&track_sub);
+                            if !full_sub.is_empty() {
+                                show_full_text_tooltip(ui, &s_r, &full_sub);
+                            }
+                            if bar_rect.width() >= 620.0 {
+                                ui.spacer();
+                                ui.caption(&format!(
+                                    "{} / {}",
+                                    format_ms(display_pos_ms),
+                                    format_ms(dur_ms)
+                                ));
+                            }
+                        });
                     }
                     let seek_w = ui.available_width().clamp(80.0, 740.0).floor();
                     let r = ui.add(Slider::new(&mut frac, 0.0..=1.0).width(seek_w));
                     ui.ctx.access_label(r.id, "Playback Position");
 
                     let track_span = (r.rect.width() - 37.0).max(1.0);
+                    // Paint glowing A–B loop highlight & markers cleanly over the seek track!
+                    if dur_ms > 0
+                        && (app.playback.ab_loop_start_ms.is_some()
+                            || app.playback.ab_loop_end_ms.is_some())
+                    {
+                        let accent = ui.ctx.theme.accent;
+                        let x_for = |ms: u64| {
+                            r.rect.min.x
+                                + 18.5
+                                + track_span * (ms as f32 / dur_ms as f32).clamp(0.0, 1.0)
+                        };
+                        let mut p = ui.painter();
+                        if let (Some(a_ms), Some(b_ms)) =
+                            (app.playback.ab_loop_start_ms, app.playback.ab_loop_end_ms)
+                        {
+                            let xa = x_for(a_ms);
+                            let xb = x_for(b_ms).max(xa + 3.0);
+                            p.fill(
+                                rect(xa, r.rect.center().y - 4.0, xb - xa, 8.0),
+                                Corner::Capsule,
+                                accent.alpha(0.38),
+                            );
+                        }
+                        if let Some(a_ms) = app.playback.ab_loop_start_ms {
+                            let xa = x_for(a_ms);
+                            p.line(
+                                vec2(xa, r.rect.min.y + 4.0),
+                                vec2(xa, r.rect.max.y - 4.0),
+                                2.2,
+                                Color::WHITE.alpha(0.92),
+                            );
+                        }
+                        if let Some(b_ms) = app.playback.ab_loop_end_ms {
+                            let xb = x_for(b_ms);
+                            p.line(
+                                vec2(xb, r.rect.min.y + 4.0),
+                                vec2(xb, r.rect.max.y - 4.0),
+                                2.2,
+                                accent.alpha(0.95),
+                            );
+                        }
+                    }
                     if r.held {
                         app.seek_scrub_frac = Some(frac);
                         if dur_ms > 0 {
@@ -669,6 +843,54 @@ fn show_player_bar(app: &mut GlassTubeApp, ctx: &mut Context, bar_rect: Rect) {
                     }
                 }
 
+                // Visualizer Studio toggle button
+                let in_viz = app.active_nav == NavSection::Visualizer && !app.has_open_detail();
+                let v_btn = if in_viz {
+                    Button::icon_only(Icon::Palette).prominent()
+                } else {
+                    Button::icon_only(Icon::Palette)
+                };
+                let v_r = ui.add(v_btn);
+                ui.ctx.access_label(v_r.id, "Visualizer Studio");
+                show_full_text_tooltip(ui, &v_r, "Visualizer Studio (V)");
+                if v_r.clicked() {
+                    app.show_immersive = false;
+                    app.navigate_to(NavSection::Visualizer);
+                }
+
+                // Floating Mini-Player & Desktop Floating Lyrics companion toggles
+                if bar_rect.width() >= 1120.0 {
+                    let mini_btn = if app.mini_player_open {
+                        Button::new("Mini").small().prominent()
+                    } else {
+                        Button::new("Mini").small()
+                    };
+                    let mini_r = ui.add(mini_btn);
+                    ui.ctx
+                        .access_label(mini_r.id, "Toggle Floating Mini-Player");
+                    show_full_text_tooltip(
+                        ui,
+                        &mini_r,
+                        "Floating Always-On-Top Liquid Glass Mini-Player",
+                    );
+                    if mini_r.clicked() {
+                        app.send_command(AppCommand::ToggleMiniPlayer);
+                    }
+
+                    let lyr_btn = if app.desktop_lyrics_open {
+                        Button::new("Overlay").small().prominent()
+                    } else {
+                        Button::new("Overlay").small()
+                    };
+                    let lyr_r = ui.add(lyr_btn);
+                    ui.ctx
+                        .access_label(lyr_r.id, "Toggle Desktop Floating Lyrics");
+                    show_full_text_tooltip(ui, &lyr_r, "Desktop Floating Karaoke Lyrics Overlay");
+                    if lyr_r.clicked() {
+                        app.send_command(AppCommand::ToggleDesktopLyrics);
+                    }
+                }
+
                 // Queue drawer toggle button
                 let q_btn = if app.show_queue {
                     Button::icon_only(Icon::Layers).prominent()
@@ -691,8 +913,10 @@ fn show_player_bar(app: &mut GlassTubeApp, ctx: &mut Context, bar_rect: Rect) {
                     if ui.add(mute_btn).clicked() {
                         app.send_command(AppCommand::ToggleMute);
                     }
-                    let vol_w = if bar_rect.width() >= 980.0 {
+                    let vol_w = if bar_rect.width() >= 1360.0 {
                         204.0
+                    } else if bar_rect.width() >= 1120.0 {
+                        136.0
                     } else {
                         148.0
                     };
@@ -766,6 +990,10 @@ fn show_home_page(app: &mut GlassTubeApp, ui: &mut Ui) {
     let chips = app.home_feed.chips.clone();
     show_mood_chips(app, ui, &chips, "home_mood_chips");
 
+    if let Some(radar) = app.release_radar_shelf.clone() {
+        show_shelf(app, ui, &radar, 30);
+    }
+
     if app.home_loading && app.home_feed.shelves.is_empty() {
         ui.card(|ui| {
             ui.horizontal(|ui| {
@@ -811,13 +1039,32 @@ fn show_explore_page(app: &mut GlassTubeApp, ui: &mut Ui) {
     ui.horizontal(|ui| {
         ui.heading("Explore");
         ui.spacer();
+        if ui.button("Refresh Radar").clicked() {
+            app.release_radar_loading = true;
+            app.send_command(AppCommand::LoadReleaseRadar {
+                force_refresh: true,
+            });
+        }
         if ui.button("Refresh").clicked() {
             app.explore_loading = true;
             app.send_command(AppCommand::LoadExplore { continuation: None });
         }
     });
-    ui.secondary("New releases, charts, moods & genres, and podcasts.");
+    ui.secondary("New releases, Release Radar, charts, moods & genres, and podcasts.");
     ui.space(12.0);
+
+    if let Some(radar) = app.release_radar_shelf.clone() {
+        show_shelf(app, ui, &radar, 31);
+    } else if app.release_radar_loading {
+        ui.card(|ui| {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.space(8.0);
+                ui.caption("Checking Release Radar for new drops from your artists…");
+            });
+        });
+        ui.space(10.0);
+    }
 
     if app.explore_loading && app.explore_feed.shelves.is_empty() {
         ui.card(|ui| {
@@ -988,6 +1235,19 @@ fn show_library_page(app: &mut GlassTubeApp, ui: &mut Ui) {
     ui.horizontal(|ui| {
         ui.heading("Library");
         ui.spacer();
+        let imp_label = if app.show_playlist_importer {
+            "Close Importer"
+        } else {
+            "Import Playlist"
+        };
+        let imp_btn = if app.show_playlist_importer {
+            Button::new(imp_label).icon(Icon::Close).small()
+        } else {
+            Button::new(imp_label).icon(Icon::Download).small().clear()
+        };
+        if ui.add(imp_btn).clicked() {
+            app.show_playlist_importer = !app.show_playlist_importer;
+        }
         if app.is_signed_in() && app.library_section.as_cloud_tab().is_some() {
             let btn_text = if app.show_new_playlist {
                 "Cancel"
@@ -1006,6 +1266,11 @@ fn show_library_page(app: &mut GlassTubeApp, ui: &mut Ui) {
             }
         }
     });
+
+    if app.show_playlist_importer {
+        ui.space(10.0);
+        show_playlist_importer_card(app, ui);
+    }
 
     ui.space(8.0);
     ScrollArea::horizontal()
@@ -1171,6 +1436,188 @@ fn show_library_page(app: &mut GlassTubeApp, ui: &mut Ui) {
     }
 }
 
+fn show_playlist_importer_card(app: &mut GlassTubeApp, ui: &mut Ui) {
+    section(
+        ui,
+        "Import Playlist — Spotify, Apple Music, CSV, M3U or Plain Text",
+        |ui| {
+            ui.caption(
+                "Paste a public Spotify or Apple Music playlist URL, or paste lines like \"Artist - Song\" or CSV.",
+            );
+            ui.space(6.0);
+            ui.add(
+                TextEdit::new(&mut app.import_input_buf)
+                    .hint("https://open.spotify.com/playlist/...  or  Daft Punk - Digital Love"),
+            );
+            ui.space(8.0);
+            ui.horizontal(|ui| {
+                if app.import_loading {
+                    ui.spinner();
+                    ui.space(6.0);
+                    let st = if app.import_status.is_empty() {
+                        "Resolving tracks on YouTube Music…"
+                    } else {
+                        &app.import_status
+                    };
+                    ui.caption(st);
+                } else {
+                    if ui.prominent_button("Match on YouTube Music").clicked()
+                        && !app.import_input_buf.trim().is_empty()
+                    {
+                        app.import_loading = true;
+                        app.import_status = "Parsing playlist source…".to_string();
+                        app.import_preview = None;
+                        app.send_command(AppCommand::ImportPlaylistResolve {
+                            input: app.import_input_buf.clone(),
+                        });
+                    }
+                    if (!app.import_input_buf.is_empty() || app.import_preview.is_some())
+                        && ui.button("Clear").clicked()
+                    {
+                        app.import_input_buf.clear();
+                        app.import_preview = None;
+                    }
+                }
+            });
+
+            if let Some(preview) = app.import_preview.as_mut() {
+                ui.space(10.0);
+                ui.separator();
+                ui.space(8.0);
+
+                let total = preview.rows.len();
+                let selected_count = preview
+                    .rows
+                    .iter()
+                    .filter(|r| r.selected && r.matched.is_some())
+                    .count();
+                ui.horizontal(|ui| {
+                    ui.strong(&format!(
+                        "{} Match Preview ({selected_count}/{total} selected)",
+                        preview.source_label
+                    ));
+                    ui.spacer();
+                    if ui.add(Button::new("Select All").small().clear()).clicked() {
+                        for r in &mut preview.rows {
+                            if r.matched.is_some() {
+                                r.selected = true;
+                            }
+                        }
+                    }
+                    if ui.add(Button::new("Select None").small().clear()).clicked() {
+                        for r in &mut preview.rows {
+                            r.selected = false;
+                        }
+                    }
+                });
+                ui.space(6.0);
+
+                ui.horizontal(|ui| {
+                    Fill::new().min(180.0).max(340.0).show(ui, |ui| {
+                        ui.add(
+                            TextEdit::new(&mut preview.playlist_title).hint("Target Playlist Name"),
+                        );
+                    });
+                    for p in [
+                        PlaylistPrivacy::Private,
+                        PlaylistPrivacy::Unlisted,
+                        PlaylistPrivacy::Public,
+                    ] {
+                        let clicked = if app.import_privacy == p {
+                            ui.prominent_button(p.label()).clicked()
+                        } else {
+                            ui.button(p.label()).clicked()
+                        };
+                        if clicked {
+                            app.import_privacy = p;
+                        }
+                    }
+                });
+
+                ui.space(8.0);
+                let list_h = (preview.rows.len() as f32 * 64.0).clamp(110.0, 270.0);
+                ScrollArea::new()
+                    .id("import_preview_rows")
+                    .height(list_h)
+                    .show(ui, |ui| {
+                        for row in &mut preview.rows {
+                            ui.horizontal(|ui| {
+                                if row.matched.is_some() {
+                                    ui.checkbox(&mut row.selected, "");
+                                } else {
+                                    ui.caption("✕");
+                                }
+                                let src = if row.source_artist.is_empty() {
+                                    row.source_title.clone()
+                                } else {
+                                    format!("{} — {}", row.source_artist, row.source_title)
+                                };
+                                Fill::new().min(120.0).show(ui, |ui| {
+                                    ui.caption(&truncate_str(&src, 34));
+                                    if let Some(m) = &row.matched {
+                                        ui.strong(&truncate_str(
+                                            &format!("→ {} · {}", m.title, m.subtitle),
+                                            46,
+                                        ));
+                                    } else {
+                                        ui.caption("No match found on YouTube Music");
+                                    }
+                                });
+                                if row.matched.is_some() {
+                                    let pct = (row.confidence * 100.0).round() as u32;
+                                    ui.caption(&format!("{pct}%"));
+                                }
+                            });
+                            ui.separator();
+                        }
+                    });
+
+                ui.space(10.0);
+                let chosen_items: Vec<gt_core::MediaItem> = preview
+                    .rows
+                    .iter()
+                    .filter(|r| r.selected)
+                    .filter_map(|r| r.matched.clone())
+                    .collect();
+                let target_title = preview.playlist_title.clone();
+                let signed_in = app.is_signed_in();
+
+                let mut commit_action: Option<bool> = None; // Some(queue_only)
+                ui.horizontal(|ui| {
+                    if signed_in
+                        && !chosen_items.is_empty()
+                        && ui
+                            .prominent_button(&format!(
+                                "Create YTM Playlist ({} songs)",
+                                chosen_items.len()
+                            ))
+                            .clicked()
+                    {
+                        commit_action = Some(false);
+                    }
+                    if !chosen_items.is_empty()
+                        && ui
+                            .button(&format!("Play / Queue ({} songs)", chosen_items.len()))
+                            .clicked()
+                    {
+                        commit_action = Some(true);
+                    }
+                });
+
+                if let Some(queue_only) = commit_action {
+                    app.send_command(AppCommand::ImportPlaylistCommit {
+                        title: target_title,
+                        privacy: app.import_privacy,
+                        items: chosen_items,
+                        queue_only,
+                    });
+                    app.show_playlist_importer = false;
+                }
+            }
+        },
+    );
+}
+
 fn show_settings_page(app: &mut GlassTubeApp, ui: &mut Ui) {
     let lang = app.config.language;
     ui.heading(lang.str_settings_title());
@@ -1196,6 +1643,30 @@ fn show_settings_page(app: &mut GlassTubeApp, ui: &mut Ui) {
                 app.set_theme(ThemeMode::Light);
             }
         });
+
+        ui.space(10.0);
+        ui.strong("Glass Studio — Visual Theme Presets");
+        ui.caption(app.config.glass_theme.description());
+        ui.space(6.0);
+        ScrollArea::horizontal()
+            .id("glass_studio_presets")
+            .height(44.0)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    for preset in GlassThemePreset::ALL {
+                        let selected = app.config.glass_theme == preset;
+                        let clicked = if selected {
+                            ui.prominent_button(preset.label()).clicked()
+                        } else {
+                            ui.button(preset.label()).clicked()
+                        };
+                        if clicked {
+                            app.set_glass_theme(preset);
+                            ui.ctx.request_relayout();
+                        }
+                    }
+                });
+            });
 
         ui.space(8.0);
         if ui
@@ -1267,6 +1738,46 @@ fn show_settings_page(app: &mut GlassTubeApp, ui: &mut Ui) {
         let tint_r = ui.slider(&mut app.config.glass_tint, 0.0..=1.0);
         ui.ctx.access_label(tint_r.id, "Glass Tint");
         if tint_r.changed {
+            app.mark_config_dirty();
+        }
+
+        ui.space(6.0);
+        ui.horizontal(|ui| {
+            ui.label(&format!(
+                "Backdrop Intensity ({:.0}%)",
+                app.config.backdrop_intensity * 100.0
+            ));
+            ui.spacer();
+            if (app.config.backdrop_intensity - 1.0).abs() > 0.02
+                && ui.add(Button::new("Reset").small().clear()).clicked()
+            {
+                app.config.backdrop_intensity = 1.0;
+                app.mark_config_dirty();
+            }
+        });
+        let bg_int_r = ui.slider(&mut app.config.backdrop_intensity, 0.0..=1.5);
+        ui.ctx.access_label(bg_int_r.id, "Backdrop Intensity");
+        if bg_int_r.changed {
+            app.mark_config_dirty();
+        }
+
+        ui.space(6.0);
+        ui.horizontal(|ui| {
+            ui.label(&format!(
+                "Specular Rim Glow ({:.0}%)",
+                app.config.rim_glow * 100.0
+            ));
+            ui.spacer();
+            if (app.config.rim_glow - 1.0).abs() > 0.02
+                && ui.add(Button::new("Reset").small().clear()).clicked()
+            {
+                app.config.rim_glow = 1.0;
+                app.mark_config_dirty();
+            }
+        });
+        let rim_r = ui.slider(&mut app.config.rim_glow, 0.0..=1.8);
+        ui.ctx.access_label(rim_r.id, "Specular Rim Glow");
+        if rim_r.changed {
             app.mark_config_dirty();
         }
 
@@ -1366,6 +1877,186 @@ fn show_settings_page(app: &mut GlassTubeApp, ui: &mut Ui) {
             }
         }
     });
+
+    ui.space(14.0);
+
+    section(ui, "Desktop Companions & System Tray", |ui| {
+        let mut close_to_tray = app.config.close_to_tray;
+        if ui
+            .toggle(
+                &mut close_to_tray,
+                "Close window to System Tray (keep music playing in background)",
+            )
+            .changed
+        {
+            app.set_close_to_tray(close_to_tray);
+        }
+        ui.space(8.0);
+        ui.horizontal(|ui| {
+            let mini_label = if app.mini_player_open {
+                "Close Floating Mini-Player"
+            } else {
+                "Launch Floating Mini-Player"
+            };
+            let mini_clicked = if app.mini_player_open {
+                ui.prominent_button(mini_label).clicked()
+            } else {
+                ui.button(mini_label).clicked()
+            };
+            if mini_clicked {
+                app.send_command(AppCommand::ToggleMiniPlayer);
+            }
+
+            let lyr_label = if app.desktop_lyrics_open {
+                "Close Desktop Floating Lyrics"
+            } else {
+                "Launch Desktop Floating Lyrics"
+            };
+            let lyr_clicked = if app.desktop_lyrics_open {
+                ui.prominent_button(lyr_label).clicked()
+            } else {
+                ui.button(lyr_label).clicked()
+            };
+            if lyr_clicked {
+                app.send_command(AppCommand::ToggleDesktopLyrics);
+            }
+
+            if app.desktop_lyrics_open {
+                let lock_label = if app.lyrics_click_through {
+                    "Unlock Lyrics Click-Through"
+                } else {
+                    "Lock Lyrics Click-Through"
+                };
+                let lock_clicked = if app.lyrics_click_through {
+                    ui.prominent_button(lock_label).clicked()
+                } else {
+                    ui.button(lock_label).clicked()
+                };
+                if lock_clicked {
+                    app.send_command(AppCommand::ToggleLyricsClickThrough);
+                }
+            }
+        });
+        ui.space(6.0);
+        ui.caption(
+            "Tip: Right-click the GlassTube System Tray icon anytime to control playback, launch companions, unlock click-through lyrics, or quit.",
+        );
+    });
+
+    ui.space(14.0);
+
+    section(
+        ui,
+        "Phone LAN Web Remote & OBS / Twitch Streamer Overlay",
+        |ui| {
+            let mut remote_on = app.config.remote_enabled;
+            if ui
+                .toggle(
+                    &mut remote_on,
+                    "Enable Local Wi-Fi Phone Remote & OBS Browser Source Server",
+                )
+                .changed
+            {
+                app.config.remote_enabled = remote_on;
+                app.mark_config_dirty();
+                let port = app.config.remote_port;
+                let pin = app.config.remote_pin.clone();
+                app.send_command(AppCommand::SetRemoteServer {
+                    enabled: remote_on,
+                    port,
+                    pin,
+                });
+            }
+            ui.space(8.0);
+            ui.horizontal(|ui| {
+                ui.caption("Port");
+                Fill::new().min(72.0).max(96.0).show(ui, |ui| {
+                    ui.add(TextEdit::new(&mut app.remote_port_buf).hint("17990"));
+                });
+                ui.space(6.0);
+                ui.caption("Optional PIN");
+                Fill::new().min(90.0).max(140.0).show(ui, |ui| {
+                    ui.add(TextEdit::new(&mut app.config.remote_pin).hint("None (open LAN)"));
+                });
+                ui.space(6.0);
+                if ui.button("Apply & Restart").clicked() {
+                    if let Ok(parsed) = app.remote_port_buf.trim().parse::<u16>()
+                        && parsed >= 1024
+                    {
+                        app.config.remote_port = parsed;
+                    }
+                    app.remote_port_buf = app.config.remote_port.to_string();
+                    app.config.remote_pin = app.config.remote_pin.trim().chars().take(12).collect();
+                    app.mark_config_dirty();
+                    let enabled = app.config.remote_enabled;
+                    let port = app.config.remote_port;
+                    let pin = app.config.remote_pin.clone();
+                    app.send_command(AppCommand::SetRemoteServer { enabled, port, pin });
+                }
+            });
+
+            if let Some(err) = &app.remote_status.error {
+                ui.space(6.0);
+                ui.caption(&format!("Server error: {err}"));
+            }
+
+            if app.remote_status.running {
+                let remote_url = app.remote_status.remote_url.clone();
+                let obs_url = app.remote_status.obs_overlay_url.clone();
+                let api_url = app.remote_status.api_url.clone();
+                let qr_url = if app.config.remote_pin.trim().is_empty() {
+                    remote_url.clone()
+                } else {
+                    format!("{remote_url}?pin={}", app.config.remote_pin.trim())
+                };
+
+                ui.space(10.0);
+                ui.horizontal(|ui| {
+                    paint_qr_code(ui, &qr_url, 132.0);
+                    ui.space(14.0);
+                    Fill::new().min(200.0).show(ui, |ui| {
+                        ui.strong("Scan with your phone camera (same Wi-Fi)");
+                        ui.caption(&format!("Phone Remote:  {remote_url}"));
+                        ui.caption(&format!("OBS Browser Source (600×140):  {obs_url}"));
+                        ui.caption(&format!("Live JSON API:  {api_url}"));
+                        ui.space(8.0);
+                        ui.horizontal(|ui| {
+                            if ui.prominent_button("Copy Phone URL").clicked() {
+                                ui.ctx.copy_text(&qr_url);
+                                ui.ctx.toast(
+                                    Some(Icon::Check),
+                                    "Copied Phone LAN Remote URL to clipboard.",
+                                );
+                            }
+                            if ui.button("Copy OBS Overlay URL").clicked() {
+                                ui.ctx.copy_text(&obs_url);
+                                ui.ctx.toast(
+                                    Some(Icon::Check),
+                                    "Copied OBS Browser Source URL to clipboard.",
+                                );
+                            }
+                            if ui.button("Copy JSON API").clicked() {
+                                ui.ctx.copy_text(&api_url);
+                                ui.ctx.toast(
+                                    Some(Icon::Check),
+                                    "Copied /api/now-playing URL to clipboard.",
+                                );
+                            }
+                        });
+                        ui.space(4.0);
+                        ui.caption(
+                            "OBS tips: Add ?theme=light, ?theme=neon, ?compact=1, or ?always=1 to the overlay URL.",
+                        );
+                    });
+                });
+            } else {
+                ui.space(6.0);
+                ui.caption(
+                    "Turn on to control GlassTube from any phone/tablet on your local Wi-Fi via QR code or add a transparent Liquid Glass Now Playing widget to OBS / Twitch.",
+                );
+            }
+        },
+    );
 
     ui.space(14.0);
 
@@ -1601,4 +2292,79 @@ fn show_settings_page(app: &mut GlassTubeApp, ui: &mut Ui) {
             }
         });
     });
+}
+
+/// Paints a compact 18px-tall clickable glass badge pill inside the Player Bar header row
+/// so A–B loop and playback speed badges never push the seek slider downward.
+fn player_badge_pill(ui: &mut Ui, _id_salt: &str, text: &str, active: bool) -> Response {
+    let style = TextStyle::new(11.0);
+    let layout = ui.layout_text(text, &style);
+    let w = (layout.size.x + 14.0).max(34.0);
+    let resp = ui.allocate_response(vec2(w, 18.0), Sense::Click);
+    let r = resp.rect;
+    let accent = ui.ctx.theme.accent;
+    let fill = if active {
+        accent.alpha(if resp.hovered { 0.42 } else { 0.30 })
+    } else if resp.hovered {
+        Color::WHITE.alpha(0.18)
+    } else {
+        Color::WHITE.alpha(0.10)
+    };
+    let border = if active {
+        accent.alpha(0.65)
+    } else {
+        Color::WHITE.alpha(0.22)
+    };
+    let mut p = ui.painter();
+    p.fill(r, Corner::Capsule, fill);
+    p.stroke(r, Corner::Capsule, 1.0, border);
+    p.text(
+        vec2(
+            r.center().x - layout.size.x * 0.5,
+            r.center().y - layout.size.y * 0.5,
+        ),
+        &layout,
+        Color::WHITE.alpha(0.95),
+    );
+    resp
+}
+
+/// Paints a crisp, scannable vector QR code with a white rounded quiet-zone frame.
+fn paint_qr_code(ui: &mut Ui, data: &str, size_px: f32) {
+    let r = ui.allocate(vec2(size_px, size_px));
+    let mut p = ui.painter();
+    p.fill(r, Corner::Radius(12.0), Color::WHITE);
+    p.stroke(
+        r,
+        Corner::Radius(12.0),
+        1.0,
+        Color::rgba(0.0, 0.0, 0.0, 0.14),
+    );
+
+    let Ok(code) = qrcode::QrCode::new(data.as_bytes()) else {
+        return;
+    };
+    let side = code.width();
+    if side == 0 {
+        return;
+    }
+    let quiet = 10.0;
+    let inner = (size_px - quiet * 2.0).max(16.0);
+    let cell = inner / side as f32;
+    let dark = Color::rgb(0.06, 0.07, 0.10);
+
+    let colors = code.into_colors();
+    for row in 0..side {
+        for col in 0..side {
+            if colors[row * side + col] == qrcode::Color::Dark {
+                let x = r.min.x + quiet + col as f32 * cell;
+                let y = r.min.y + quiet + row as f32 * cell;
+                p.fill(
+                    rect(x, y, cell + 0.35, cell + 0.35),
+                    Corner::Radius(0.0),
+                    dark,
+                );
+            }
+        }
+    }
 }

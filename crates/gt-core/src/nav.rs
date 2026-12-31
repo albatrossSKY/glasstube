@@ -10,17 +10,19 @@ pub enum NavSection {
     Search,
     Library,
     SoundLab,
+    Visualizer,
     Recap,
     Settings,
 }
 
 impl NavSection {
-    pub const ALL: [NavSection; 7] = [
+    pub const ALL: [NavSection; 8] = [
         NavSection::Home,
         NavSection::Explore,
         NavSection::Search,
         NavSection::Library,
         NavSection::SoundLab,
+        NavSection::Visualizer,
         NavSection::Recap,
         NavSection::Settings,
     ];
@@ -40,6 +42,7 @@ impl NavSection {
             NavSection::Search => "Search",
             NavSection::Library => "Library",
             NavSection::SoundLab => "Sound Lab",
+            NavSection::Visualizer => "Visualizer",
             NavSection::Recap => "Recap",
             NavSection::Settings => "Settings",
         }

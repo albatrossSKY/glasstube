@@ -1,10 +1,14 @@
 pub mod client;
+pub mod importer;
 pub mod next;
 pub mod parser;
+pub mod radar;
 
 use thiserror::Error;
 
 pub use client::InnerTubeClient;
+pub use importer::resolve_playlist_import;
+pub use radar::build_release_radar;
 
 #[derive(Debug, Error)]
 pub enum InnerTubeError {
