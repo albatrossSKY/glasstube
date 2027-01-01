@@ -96,7 +96,7 @@ jobs:
           mkdir -p dist
           VERSION="${GITHUB_REF_NAME#v}"
           VERSION="${VERSION:-0.2.0}"
-          tar -czf "dist/${{ matrix.artifact }}.tar.gz" -C "target/${{ matrix.target }}/release" glasstube -C "../../../packaging/linux" glasstube.desktop
+          tar -czf "dist/${{ matrix.artifact }}.tar.gz" -C "target/${{ matrix.target }}/release" glasstube -C "../../../packaging/linux" glasstube.desktop -C "../icons" glasstube-256.png
           bash packaging/linux/build-deb.sh "$VERSION" amd64 "target/${{ matrix.target }}/release/glasstube"
 
       - name: Package, Sign & Notarize macOS .app bundle & .dmg
@@ -113,6 +113,7 @@ jobs:
           cp "target/${{ matrix.target }}/release/glasstube" "GlassTube.app/Contents/MacOS/glasstube"
           chmod +x "GlassTube.app/Contents/MacOS/glasstube"
           cp packaging/macos/Info.plist "GlassTube.app/Contents/Info.plist"
+          cp packaging/icons/glasstube.icns "GlassTube.app/Contents/Resources/glasstube.icns"
 
           DMG_PATH="dist/${{ matrix.artifact }}.dmg"
 

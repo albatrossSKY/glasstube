@@ -19,71 +19,38 @@ pub enum TrayAction {
     Quit,
 }
 
-/// Generates a crisp anti-aliased Liquid Glass crimson Play emblem (`size × size` RGBA8)
-/// suitable for both the OS window/taskbar icon and native System Tray icon.
+/// Embedded GlassTube vacuum-tube application icon (128x128 RGBA PNG).
+const GLASSTUBE_ICON_PNG: &[u8] = include_bytes!("../../../packaging/icons/glasstube-128.png");
+
+/// Decodes the embedded GlassTube vacuum-tube icon and resizes it cleanly to `size × size` RGBA8
+/// for the OS window/taskbar icon and native System Tray icon across Windows, macOS, and Linux.
 pub fn glasstube_icon_rgba(size: u32) -> (u32, u32, Vec<u8>) {
     let s = size.max(16);
+    if let Ok(img) = image::load_from_memory(GLASSTUBE_ICON_PNG) {
+        let resized = if img.width() == s && img.height() == s {
+            img.to_rgba8()
+        } else {
+            img.resize_exact(s, s, image::imageops::FilterType::Lanczos3)
+                .to_rgba8()
+        };
+        return (s, s, resized.into_raw());
+    }
+
+    // Fallback minimal crimson circle if decoding ever failed.
     let mut rgba = vec![0u8; (s * s * 4) as usize];
     let center = (s as f32 - 1.0) * 0.5;
-    let radius = s as f32 * 0.46;
-
-    // Normalized triangle vertices inside the circle for the white Play icon
-    let ax = -0.26_f32;
-    let ay = -0.34_f32;
-    let bx = -0.26_f32;
-    let by = 0.34_f32;
-    let cx = 0.38_f32;
-    let cy = 0.0_f32;
-
+    let radius = s as f32 * 0.45;
     for y in 0..s {
         for x in 0..s {
-            let dx = x as f32 - center;
-            let dy = y as f32 - center;
-            let dist = (dx * dx + dy * dy).sqrt();
-            let alpha_edge = (radius + 0.8 - dist).clamp(0.0, 1.0);
-            if alpha_edge <= 0.0 {
-                continue;
+            let dist = (x as f32 - center).hypot(y as f32 - center);
+            let alpha = (radius + 0.8 - dist).clamp(0.0, 1.0);
+            if alpha > 0.0 {
+                let idx = ((y * s + x) * 4) as usize;
+                rgba[idx] = 235;
+                rgba[idx + 1] = 88;
+                rgba[idx + 2] = 62;
+                rgba[idx + 3] = (alpha * 255.0).round() as u8;
             }
-
-            // Normalized [-1, 1] coordinates inside circle
-            let nx = dx / radius;
-            let ny = dy / radius;
-
-            // Deep crimson -> magenta Liquid Glass radial sheen + bright specular rim
-            let grad_t = ((ny + 1.0) * 0.5).clamp(0.0, 1.0);
-            let mut r = 0.96 - grad_t * 0.24;
-            let mut g = 0.20 - grad_t * 0.08;
-            let mut b = 0.34 + grad_t * 0.16;
-
-            // Top-left glass specular highlight
-            let spec = (1.0 - ((nx + 0.32).hypot(ny + 0.40) * 1.45)).clamp(0.0, 1.0);
-            r = (r + spec * 0.24).min(1.0);
-            g = (g + spec * 0.22).min(1.0);
-            b = (b + spec * 0.24).min(1.0);
-
-            // Crisp specular outer rim
-            let rim = (1.0 - ((dist - (radius - 1.3)).abs() / 1.6)).clamp(0.0, 1.0);
-            r = (r + rim * 0.28).min(1.0);
-            g = (g + rim * 0.28).min(1.0);
-            b = (b + rim * 0.32).min(1.0);
-
-            // Anti-aliased white play triangle via barycentric / signed edge distance
-            let e1 = (bx - ax) * (ny - ay) - (by - ay) * (nx - ax);
-            let e2 = (cx - bx) * (ny - by) - (cy - by) * (nx - bx);
-            let e3 = (ax - cx) * (ny - cy) - (ay - cy) * (nx - cx);
-            let min_e = e1.min(e2).min(e3);
-            let tri_cov = ((min_e + 0.03) / 0.06).clamp(0.0, 1.0);
-            if e1 > -0.03 && e2 > -0.03 && e3 > -0.03 {
-                r = r + (1.0 - r) * tri_cov;
-                g = g + (1.0 - g) * tri_cov;
-                b = b + (1.0 - b) * tri_cov;
-            }
-
-            let idx = ((y * s + x) * 4) as usize;
-            rgba[idx] = (r * 255.0).round() as u8;
-            rgba[idx + 1] = (g * 255.0).round() as u8;
-            rgba[idx + 2] = (b * 255.0).round() as u8;
-            rgba[idx + 3] = (alpha_edge * 255.0).round() as u8;
         }
     }
     (s, s, rgba)
@@ -279,12 +246,9 @@ mod tests {
         let (w, h, rgba) = glasstube_icon_rgba(32);
         assert_eq!((w, h), (32, 32));
         assert_eq!(rgba.len(), 32 * 32 * 4);
-        let opaque = rgba
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .filter(|p| p[3] > 200)
-            .count();
-        assert!(opaque > 400, "expected crisp filled circular icon");
+        let visible = rgba.as_chunks::<4>().0.iter().filter(|p| p[3] > 32).count();
+        assert!(visible > 250, "expected crisp visible vacuum-tube icon");
+        // Corners should remain transparent.
+        assert!(rgba[3] < 20, "top-left corner should be transparent");
     }
 }

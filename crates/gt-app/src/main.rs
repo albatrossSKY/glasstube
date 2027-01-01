@@ -163,7 +163,7 @@ fn main() -> Result<()> {
         shared_waker,
     );
 
-    let (iw, ih, irgba) = glasstube_icon_rgba(32);
+    let (iw, ih, irgba) = glasstube_icon_rgba(64);
     let options = Options {
         title: "GlassTube — YouTube Music".into(),
         size: (1220.0, 780.0),

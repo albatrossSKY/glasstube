@@ -6,9 +6,9 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, Datelike, Duration, NaiveDate, Timelike, Utc};
 use gt_core::{
     AccountProfile, AlarmSourceKind, AudioCodec, LocalTrack, MediaItem, MediaKind,
-    OfflineCacheEntry, PendingScrobble, RecapPeriod, RecapReport, Shelf, SmartPlaylist,
-    SmartPlaylistRule, SoundLabState, TopArtistStat, TopTrackStat, TrackAnalysis, TrackOverride,
-    WakeAlarm, default_smart_playlists,
+    OfflineCacheEntry, PendingScrobble, RecapPeriod, RecapReport, RecentPlayStat, Shelf,
+    SmartPlaylist, SmartPlaylistRule, SoundLabState, TopArtistStat, TopTrackStat, TrackAnalysis,
+    TrackOverride, WakeAlarm, default_smart_playlists,
 };
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{Row, SqlitePool};
@@ -781,12 +781,29 @@ impl Database {
             .await?
         };
 
+        #[derive(Default)]
+        struct ArtistAgg {
+            display_name: String,
+            plays: u64,
+            secs: u64,
+            vids: HashSet<String>,
+            per_track: HashMap<String, (String, u64)>,
+        }
+        let pct_u8 = |num: u64, den: u64| -> u8 {
+            num.saturating_mul(100)
+                .checked_div(den)
+                .unwrap_or(0)
+                .min(100) as u8
+        };
+
         let mut total_plays: u64 = 0;
         let mut total_ms: u64 = 0;
         let mut unique_tracks: HashSet<String> = HashSet::new();
         let mut unique_artists: HashSet<String> = HashSet::new();
-        let mut artist_agg: HashMap<String, (u64, u64)> = HashMap::new();
-        let mut track_agg: HashMap<String, (String, String, u64, u64)> = HashMap::new();
+        let mut artist_agg: HashMap<String, ArtistAgg> = HashMap::new();
+        // video_id -> (title, artist, plays, secs, last_played_at)
+        let mut track_agg: HashMap<String, (String, String, u64, u64, String)> = HashMap::new();
+        let mut recent_plays: Vec<RecentPlayStat> = Vec::new();
         let mut hour_distribution = [0u32; 24];
         let mut weekday_distribution = [0u32; 7];
         let mut active_days: BTreeSet<NaiveDate> = BTreeSet::new();
@@ -814,36 +831,69 @@ impl Database {
                 .filter(|s| !s.is_empty())
                 .unwrap_or("Unknown Artist")
                 .to_string();
+            let artist_key = artist.to_ascii_lowercase();
 
             total_plays += 1;
             total_ms += effective_ms;
             unique_tracks.insert(video_id.clone());
-            unique_artists.insert(artist.to_ascii_lowercase());
+            unique_artists.insert(artist_key.clone());
 
-            let a = artist_agg.entry(artist.clone()).or_insert((0, 0));
-            a.0 += 1;
-            a.1 += effective_secs;
+            let a = artist_agg.entry(artist_key).or_insert_with(|| ArtistAgg {
+                display_name: artist.clone(),
+                ..Default::default()
+            });
+            a.plays += 1;
+            a.secs += effective_secs;
+            a.vids.insert(video_id.clone());
+            let at = a
+                .per_track
+                .entry(video_id.clone())
+                .or_insert_with(|| (title.clone(), 0));
+            at.1 += 1;
 
             let t = track_agg
-                .entry(video_id)
-                .or_insert_with(|| (title, artist, 0, 0));
+                .entry(video_id.clone())
+                .or_insert_with(|| (title.clone(), artist.clone(), 0, 0, played_at.clone()));
             t.2 += 1;
             t.3 += effective_secs;
+            t.4 = played_at.clone();
+
+            recent_plays.push(RecentPlayStat {
+                video_id,
+                title,
+                artist,
+                played_at: played_at.clone(),
+                duration_secs: effective_secs,
+            });
 
             if let Ok(dt) = DateTime::parse_from_rfc3339(&played_at) {
-                let utc = dt.with_timezone(&Utc);
-                hour_distribution[utc.hour() as usize % 24] += 1;
-                weekday_distribution[utc.weekday().num_days_from_monday() as usize % 7] += 1;
-                active_days.insert(utc.date_naive());
+                let local = dt.with_timezone(&chrono::Local);
+                hour_distribution[local.hour() as usize % 24] += 1;
+                weekday_distribution[local.weekday().num_days_from_monday() as usize % 7] += 1;
+                active_days.insert(local.date_naive());
             }
         }
 
+        let total_secs = total_ms / 1000;
+
         let mut top_artists: Vec<TopArtistStat> = artist_agg
-            .into_iter()
-            .map(|(artist, (play_count, total_secs))| TopArtistStat {
-                artist,
-                play_count,
-                total_secs,
+            .into_values()
+            .map(|agg| {
+                let top_song = agg.per_track.into_iter().max_by(|a, b| a.1.1.cmp(&b.1.1));
+                let share_percent = if total_secs > 0 {
+                    pct_u8(agg.secs, total_secs)
+                } else {
+                    pct_u8(agg.plays, total_plays)
+                };
+                TopArtistStat {
+                    artist: agg.display_name,
+                    play_count: agg.plays,
+                    total_secs: agg.secs,
+                    unique_tracks: agg.vids.len() as u64,
+                    top_track_video_id: top_song.as_ref().map(|(vid, _)| vid.clone()),
+                    top_track_title: top_song.map(|(_, (t, _))| t),
+                    share_percent,
+                }
             })
             .collect();
         top_artists.sort_by(|a, b| {
@@ -856,12 +906,17 @@ impl Database {
         let mut top_tracks: Vec<TopTrackStat> = track_agg
             .into_iter()
             .map(
-                |(video_id, (title, artist, play_count, total_secs))| TopTrackStat {
-                    video_id,
-                    title,
-                    artist,
-                    play_count,
-                    total_secs,
+                |(video_id, (title, artist, play_count, track_secs, last_played_at))| {
+                    let share_percent = pct_u8(play_count, total_plays);
+                    TopTrackStat {
+                        video_id,
+                        title,
+                        artist,
+                        play_count,
+                        total_secs: track_secs,
+                        last_played_at: Some(last_played_at),
+                        share_percent,
+                    }
                 },
             )
             .collect();
@@ -872,22 +927,76 @@ impl Database {
         });
         top_tracks.truncate(15);
 
+        recent_plays.reverse();
+        recent_plays.truncate(12);
+
         let (current_streak_days, longest_streak_days) = compute_streaks(&active_days);
+        let active_days_count = active_days.len() as u32;
+        let avg_daily_mins = (total_secs / 60)
+            .checked_div(u64::from(active_days_count))
+            .unwrap_or(0);
+        let peak_hour = hour_distribution
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| **c > 0)
+            .max_by_key(|(_, c)| **c)
+            .map(|(h, _)| h as u8);
+        let peak_weekday = weekday_distribution
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| **c > 0)
+            .max_by_key(|(_, c)| **c)
+            .map(|(d, _)| d as u8);
+        let discovery_percent = pct_u8(unique_tracks.len() as u64, total_plays);
+        let listening_persona =
+            classify_listening_persona(total_plays, peak_hour, discovery_percent);
 
         Ok(RecapReport {
             period,
             total_plays,
-            total_secs: total_ms / 1000,
+            total_secs,
             unique_tracks: unique_tracks.len() as u64,
             unique_artists: unique_artists.len() as u64,
             current_streak_days,
             longest_streak_days,
+            active_days_count,
+            avg_daily_mins,
+            peak_hour,
+            peak_weekday,
+            discovery_percent,
+            listening_persona,
             top_artists,
             top_tracks,
+            recent_plays,
             hour_distribution,
             weekday_distribution,
         })
     }
+}
+
+fn classify_listening_persona(
+    total_plays: u64,
+    peak_hour: Option<u8>,
+    discovery_percent: u8,
+) -> String {
+    if total_plays == 0 {
+        return "Ready to Listen".to_string();
+    }
+    let time_vibe = match peak_hour.unwrap_or(14) {
+        0..=4 | 22..=23 => "Night Owl",
+        5..=10 => "Morning Ritualist",
+        11..=16 => "Afternoon Groover",
+        17..=21 => "Golden-Hour Listener",
+        _ => "Sound Seeker",
+    };
+    let style = if discovery_percent >= 75 {
+        "Explorer"
+    } else if discovery_percent <= 35 {
+        "Heavy Repeater"
+    } else {
+        "Curator"
+    };
+    format!("{time_vibe} · {style}")
 }
 
 fn compute_streaks(days: &BTreeSet<NaiveDate>) -> (u32, u32) {
@@ -911,7 +1020,7 @@ fn compute_streaks(days: &BTreeSet<NaiveDate>) -> (u32, u32) {
     }
 
     // Current streak counts backwards from today (or yesterday if not played yet today).
-    let today = Utc::now().date_naive();
+    let today = chrono::Local::now().date_naive();
     let mut cursor = if days.contains(&today) {
         today
     } else if days.contains(&(today - Duration::days(1))) {

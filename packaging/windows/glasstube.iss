@@ -1,7 +1,7 @@
 ; GlassTube — Windows Installer Script (Inno Setup 6+)
 
 #define MyAppName "GlassTube"
-#define MyAppVersion "0.1.0"
+#define MyAppVersion "0.4.0"
 #define MyAppPublisher "GlassTube Contributors"
 #define MyAppExeName "glasstube.exe"
 
@@ -13,6 +13,8 @@ AppPublisher={#MyAppPublisher}
 DefaultDirName={autopf}\{#MyAppName}
 DefaultGroupName={#MyAppName}
 OutputBaseFilename=GlassTube-{#MyAppVersion}-windows-x64-setup
+SetupIconFile=..\icons\glasstube.ico
+UninstallDisplayIcon={app}\{#MyAppExeName}
 Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern

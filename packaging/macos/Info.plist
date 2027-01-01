@@ -8,6 +8,8 @@
     <string>GlassTube</string>
     <key>CFBundleExecutable</key>
     <string>glasstube</string>
+    <key>CFBundleIconFile</key>
+    <string>glasstube</string>
     <key>CFBundleIdentifier</key>
     <string>io.glasstube.GlassTube</string>
     <key>CFBundleInfoDictionaryVersion</key>
@@ -17,9 +19,9 @@
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.3.8</string>
+    <string>0.4.0</string>
     <key>CFBundleVersion</key>
-    <string>0.3.8</string>
+    <string>0.4.0</string>
     <key>LSMinimumSystemVersion</key>
     <string>12.0</string>
     <key>NSHighResolutionCapable</key>

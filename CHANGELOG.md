@@ -2,6 +2,19 @@
 
 All notable changes to **GlassTube** are documented in this file.
 
+## [0.4.0] — 2027-01-01
+
+### Added
+- **Official Vacuum-Tube Application Icon across Windows, macOS & Linux (`packaging/icons`, `gt-platform`, `gt-app`)**:
+  - Generated multi-resolution transparent PNGs (`32–1024px`), Windows multi-frame `.ico`, and macOS `.icns` from the custom glowing GlassTube vacuum-tube artwork.
+  - Embedded `glasstube.ico` directly into the Windows `glasstube.exe` PE resource (`build.rs` via `winresource`) and Inno Setup installer for crisp desktop, shortcut, taskbar, and Explorer icons.
+  - Wired `glasstube.icns` into `Info.plist` + macOS `.app`/`.dmg` bundles, installed `hicolor` PNG icons + `Icon=glasstube` in Linux `.desktop`/`.deb` packages, and updated runtime window/taskbar (`64×64`) and native System Tray (`32×32`) icons via `gt-platform::glasstube_icon_rgba`.
+- **Recap Studio Complete Rework (`gt-core`, `gt-db`, `gt-ui`)**:
+  - Added rich local SQLite listening analytics computed in **local time**: Listener Persona, Discovery Rate %, Active Days, Avg Daily Minutes, Peak Listening Hour, Peak Day of Week, per-artist song counts & listening share %, per-artist `#1` top track, and a Recently Played timeline.
+  - Rebuilt the Recap page into a fully interactive studio dashboard: Hero Spotlight Banner (`#1 Song` & `#1 Artist` with cover art), **`Play Top Mix`** one-click playlist launcher, **`Copy Summary`** shareable clipboard export, 4 enriched KPI cards, side-by-side interactive **Top Tracks** & **Top Artists** leaderboards (every track title, artwork, and artist name is clickable, with Play / Play Next / Download / Right-Click Context Menu support and proportional share bars), interactive 24-hour local heatmap with per-hour hover tooltips, and a clickable Recently Played timeline.
+
+---
+
 ## [0.3.8] — 2027-01-01
 
 ### Fixed & Improved

@@ -28,7 +28,7 @@ pub use dsp::{
 pub use ecosystem::{
     ActiveAlarmState, AlarmSourceKind, CastDevice, CastProtocol, CastState, DeepLinkAction,
     IntegrationConfig, IntegrationStatus, JamPeer, JamRoomState, PendingScrobble, RecapPeriod,
-    RecapReport, TopArtistStat, TopTrackStat, UpdateInfo, WakeAlarm,
+    RecapReport, RecentPlayStat, TopArtistStat, TopTrackStat, UpdateInfo, WakeAlarm,
 };
 pub use events::{AppCommand, AppEvent, PlaybackHealthReport, RemoteServerStatus};
 pub use i18n::{GpuQualityMode, Language};

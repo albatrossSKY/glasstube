@@ -366,6 +366,12 @@ fn layout_settles_with_zero_flicker_across_all_pages_and_queue_drawer() {
         unique_artists: 7,
         current_streak_days: 5,
         longest_streak_days: 12,
+        active_days_count: 9,
+        avg_daily_mins: 18,
+        peak_hour: Some(9),
+        peak_weekday: Some(4),
+        discovery_percent: 43,
+        listening_persona: "Morning Ritualist · Curator".into(),
         hour_distribution: [
             0, 0, 1, 0, 0, 0, 0, 2, 4, 6, 5, 3, 2, 4, 5, 3, 2, 1, 2, 1, 1, 0, 0, 0,
         ],
@@ -376,11 +382,24 @@ fn layout_settles_with_zero_flicker_across_all_pages_and_queue_drawer() {
             artist: "JamisonParker".into(),
             play_count: 9,
             total_secs: 1782,
+            share_percent: 21,
+            ..Default::default()
         }],
         top_artists: vec![gt_core::TopArtistStat {
             artist: "JamisonParker".into(),
             play_count: 14,
             total_secs: 2800,
+            unique_tracks: 4,
+            top_track_video_id: Some("vid_0000000".into()),
+            top_track_title: Some("Tearing Through Me".into()),
+            share_percent: 28,
+        }],
+        recent_plays: vec![gt_core::RecentPlayStat {
+            video_id: "vid_0000000".into(),
+            title: "Tearing Through Me".into(),
+            artist: "JamisonParker".into(),
+            played_at: "2027-01-01T12:00:00Z".into(),
+            duration_secs: 198,
         }],
     };
     app.active_track = Some(sample_items[0].clone());

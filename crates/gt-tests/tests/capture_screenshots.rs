@@ -356,6 +356,12 @@ async fn generate_six_readme_screenshots() {
         unique_artists: 52,
         current_streak_days: 19,
         longest_streak_days: 34,
+        active_days_count: 24,
+        avg_daily_mins: 65,
+        peak_hour: Some(16),
+        peak_weekday: Some(4),
+        discovery_percent: 38,
+        listening_persona: "Afternoon Groover · Curator".into(),
         hour_distribution: [
             4, 2, 1, 0, 0, 1, 5, 14, 22, 31, 28, 24, 19, 26, 34, 38, 41, 35, 29, 24, 21, 16, 10, 7,
         ],
@@ -371,6 +377,8 @@ async fn generate_six_readme_screenshots() {
                 artist: t.split_artist_and_meta().0,
                 play_count: 32 - i as u64 * 5,
                 total_secs: (32 - i as u64 * 5) * 245,
+                share_percent: (8 - i as u8).max(1),
+                ..Default::default()
             })
             .collect(),
         top_artists: vec![
@@ -378,28 +386,44 @@ async fn generate_six_readme_screenshots() {
                 artist: "Daft Punk".into(),
                 play_count: 96,
                 total_secs: 23_400,
+                unique_tracks: 14,
+                share_percent: 25,
+                ..Default::default()
             },
             TopArtistStat {
                 artist: "Nujabes".into(),
                 play_count: 68,
                 total_secs: 15_900,
+                unique_tracks: 11,
+                share_percent: 17,
+                ..Default::default()
             },
             TopArtistStat {
                 artist: "Tame Impala".into(),
                 play_count: 54,
                 total_secs: 13_200,
+                unique_tracks: 9,
+                share_percent: 14,
+                ..Default::default()
             },
             TopArtistStat {
                 artist: "Khruangbin".into(),
                 play_count: 42,
                 total_secs: 9_800,
+                unique_tracks: 7,
+                share_percent: 10,
+                ..Default::default()
             },
             TopArtistStat {
                 artist: "HOME".into(),
                 play_count: 36,
                 total_secs: 7_400,
+                unique_tracks: 6,
+                share_percent: 8,
+                ..Default::default()
             },
         ],
+        ..Default::default()
     };
 
     // Drain all events & extract dynamic palette from the hero artwork.

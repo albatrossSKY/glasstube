@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+chrono.workspace = true
 gt-config.workspace = true
 gt-core.workspace = true
 gt-dsp.workspace = true

@@ -62,25 +62,45 @@ impl RecapPeriod {
 }
 
 /// Aggregated artist listening statistic for Local Recap.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TopArtistStat {
     pub artist: String,
     pub play_count: u64,
     pub total_secs: u64,
+    pub unique_tracks: u64,
+    pub top_track_video_id: Option<String>,
+    pub top_track_title: Option<String>,
+    pub share_percent: u8,
 }
 
 /// Aggregated track listening statistic for Local Recap.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TopTrackStat {
     pub video_id: String,
     pub title: String,
     pub artist: String,
     pub play_count: u64,
     pub total_secs: u64,
+    pub last_played_at: Option<String>,
+    pub share_percent: u8,
+}
+
+/// Single recent play item shown in the Recap Studio listening timeline.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RecentPlayStat {
+    pub video_id: String,
+    pub title: String,
+    pub artist: String,
+    pub played_at: String,
+    pub duration_secs: u64,
 }
 
 /// Always-On Local Recap report computed from SQLite `listening_history`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct RecapReport {
     pub period: RecapPeriod,
     pub total_plays: u64,
@@ -89,11 +109,18 @@ pub struct RecapReport {
     pub unique_artists: u64,
     pub current_streak_days: u32,
     pub longest_streak_days: u32,
+    pub active_days_count: u32,
+    pub avg_daily_mins: u64,
+    pub peak_hour: Option<u8>,
+    pub peak_weekday: Option<u8>,
+    pub discovery_percent: u8,
+    pub listening_persona: String,
     pub top_artists: Vec<TopArtistStat>,
     pub top_tracks: Vec<TopTrackStat>,
-    /// Number of plays per local/UTC hour (0..=23).
+    pub recent_plays: Vec<RecentPlayStat>,
+    /// Number of plays per local hour (0..=23).
     pub hour_distribution: [u32; 24],
-    /// Number of plays per weekday (0 = Mon .. 6 = Sun).
+    /// Number of plays per local weekday (0 = Mon .. 6 = Sun).
     pub weekday_distribution: [u32; 7],
 }
 

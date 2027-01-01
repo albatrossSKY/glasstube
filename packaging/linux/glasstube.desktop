@@ -3,6 +3,7 @@ Name=GlassTube
 GenericName=YouTube Music Player
 Comment=Pure-Rust native YouTube Music desktop client with optical Liquid Glass UI
 Exec=glasstube %u
+Icon=glasstube
 Terminal=false
 Type=Application
 Categories=AudioVideo;Audio;Music;Player;

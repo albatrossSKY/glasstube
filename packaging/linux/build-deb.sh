@@ -8,11 +8,16 @@ OUT_DIR="dist"
 STAGE="target/deb-stage"
 
 rm -rf "$STAGE"
-mkdir -p "$STAGE/DEBIAN" "$STAGE/usr/bin" "$STAGE/usr/share/applications" "$OUT_DIR"
+mkdir -p "$STAGE/DEBIAN" "$STAGE/usr/bin" "$STAGE/usr/share/applications" "$STAGE/usr/share/pixmaps" "$OUT_DIR"
 
 cp "$BIN_PATH" "$STAGE/usr/bin/glasstube"
 chmod 755 "$STAGE/usr/bin/glasstube"
 cp packaging/linux/glasstube.desktop "$STAGE/usr/share/applications/glasstube.desktop"
+cp packaging/icons/glasstube-256.png "$STAGE/usr/share/pixmaps/glasstube.png"
+for sz in 32 48 64 128 256 512; do
+  mkdir -p "$STAGE/usr/share/icons/hicolor/${sz}x${sz}/apps"
+  cp "packaging/icons/glasstube-${sz}.png" "$STAGE/usr/share/icons/hicolor/${sz}x${sz}/apps/glasstube.png"
+done
 
 cat > "$STAGE/DEBIAN/control" <<EOF
 Package: glasstube
