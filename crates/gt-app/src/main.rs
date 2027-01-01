@@ -26,9 +26,15 @@ use crate::backend::{BackendStartConfig, run_backend_loop};
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
 
-    // Ephemeral native WebView subprocess mode: exits cleanly right after capturing cookies.
+    // Native WebView sign-in subprocess mode: uses a persistent app-scoped profile directory
+    // so Google issues standard long-lived desktop cookies, then exits right after capturing them.
     if args.iter().any(|arg| arg == "--auth-webview") {
-        if let Err(err) = run_auth_webview_process() {
+        let profile_dir = args
+            .iter()
+            .position(|arg| arg == "--profile-dir")
+            .and_then(|pos| args.get(pos + 1))
+            .map(std::path::PathBuf::from);
+        if let Err(err) = run_auth_webview_process(profile_dir) {
             eprintln!("GlassTube WebView sign-in failed: {err}");
             std::process::exit(1);
         }

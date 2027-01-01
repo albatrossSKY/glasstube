@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::process::Child;
 use std::sync::Arc;
 use std::sync::mpsc;
@@ -6,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use gt_artwork::ArtworkCache;
 use gt_audio::EngineEvent;
-use gt_auth::{AuthError, SessionStore, verify_and_discover_accounts};
+use gt_auth::{SessionStore, verify_and_discover_accounts};
 use gt_config::AppPaths;
 use gt_core::{
     AlarmSourceKind, AppCommand, AppEvent, AudioQuality, AuthSession, AuthStatus, DetailPage,
@@ -61,8 +62,10 @@ pub(crate) struct BackendState {
     pub(crate) artwork_sem: Arc<Semaphore>,
     pub(crate) detail_cache: Arc<Mutex<HashMap<String, (Instant, DetailPage)>>>,
     pub(crate) store: Arc<dyn SessionStore>,
+    pub(crate) auth_profile_dir: PathBuf,
     pub(crate) backend_name: String,
     pub(crate) current_session: Option<AuthSession>,
+    pub(crate) cookie_sync_ticks: u32,
     pub(crate) playback: PlaybackController,
     pub(crate) os_media: OsMediaController,
     pub(crate) discord_rpc: DiscordRpcClient,
@@ -170,7 +173,33 @@ pub(crate) async fn run_backend_loop(cfg: BackendStartConfig) {
         })
         .expect("failed spawning engine event bridge thread");
 
-    // Silently refresh stored session metadata on startup.
+    let auth_profile_dir = paths.data_dir.join("auth_profile");
+
+    // Hydrate cached accounts from SQLite immediately so the signed-in header shows the user's
+    // name and avatar right away (even offline or if Google temporarily rotates cookies).
+    if let Some(session) = initial_session.as_mut()
+        && let Some(db) = &db
+        && let Ok(cached_accounts) = db.list_accounts().await
+        && !cached_accounts.is_empty()
+    {
+        session.accounts = cached_accounts.clone();
+        let active = session.active_account().cloned();
+        emit(
+            &event_tx,
+            &waker,
+            AppEvent::AuthChanged(AuthStatus::SignedIn {
+                active_account: active,
+                accounts: cached_accounts,
+                keyring_backend: backend_name.clone(),
+            }),
+        );
+    }
+
+    // Silently refresh stored session metadata and rotated cookies on startup.
+    // IMPORTANT: Never automatically clear stored credentials or force Sign Out on startup
+    // failure — Google frequently rotates short-lived cookies between app updates/restarts
+    // while the underlying SAPISID/SID session remains usable. Credentials are cleared ONLY
+    // when the user explicitly clicks Sign Out.
     if let Some(mut session) = initial_session.clone() {
         match verify_and_discover_accounts(&http, &mut session).await {
             Ok(accounts) => {
@@ -195,30 +224,14 @@ pub(crate) async fn run_backend_loop(cfg: BackendStartConfig) {
                     }),
                 );
             }
-            Err(AuthError::SessionRejected { status, detail })
-                if status == 401 || status == 403 =>
-            {
-                warn!("stored YouTube Music session expired (HTTP {status}): {detail}");
-                let _ = store.clear();
-                innertube.set_session(None);
-                initial_session = None;
-                emit(
-                    &event_tx,
-                    &waker,
-                    AppEvent::AuthChanged(AuthStatus::SignedOut),
-                );
-                emit(
-                    &event_tx,
-                    &waker,
-                    AppEvent::Toast {
-                        message: "Your YouTube Music session expired — please sign in again."
-                            .into(),
-                        is_error: false,
-                    },
-                );
-            }
             Err(err) => {
-                warn!("background session verification failed (offline or transient): {err}");
+                warn!(
+                    "startup session verification could not refresh account header (keeping stored session): {err}"
+                );
+                // Persist any rotated Set-Cookie values we may have received during the refresh attempt.
+                let _ = store.save(&session);
+                innertube.set_session(Some(session.clone()));
+                initial_session = Some(session);
             }
         }
     }
@@ -358,8 +371,10 @@ pub(crate) async fn run_backend_loop(cfg: BackendStartConfig) {
         artwork_sem,
         detail_cache,
         store,
+        auth_profile_dir,
         backend_name,
         current_session: initial_session,
+        cookie_sync_ticks: 0,
         playback,
         os_media,
         discord_rpc,
@@ -436,6 +451,11 @@ pub(crate) async fn run_backend_loop(cfg: BackendStartConfig) {
                 }
             }
         }
+    }
+
+    // Flush any rotated Google cookies captured during this session to the OS keyring before exit.
+    if let Some(updated) = state.innertube.take_session_if_dirty() {
+        let _ = state.store.save(&updated);
     }
 
     state.cast_mgr.disconnect().await;
@@ -541,6 +561,16 @@ impl BackendState {
         }
 
         self.playback.tick_sleep_timer();
+
+        // Periodically flush rotated Google session cookies (Set-Cookie updates from InnerTube)
+        // back to the OS keyring so long-running sessions stay fresh across restarts & updates.
+        self.cookie_sync_ticks = self.cookie_sync_ticks.wrapping_add(1);
+        if self.cookie_sync_ticks.is_multiple_of(30)
+            && let Some(updated) = self.innertube.take_session_if_dirty()
+        {
+            self.current_session = Some(updated.clone());
+            let _ = self.store.save(&updated);
+        }
 
         // Milestone 18: Poll Wake-Up Alarms (works even while minimized to System Tray).
         let (due_alarms, disabled_oneshots) = self.alarm_scheduler.poll_due(chrono::Local::now());

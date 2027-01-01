@@ -22,6 +22,7 @@ impl BackendState {
             artwork_sem,
             detail_cache,
             store,
+            auth_profile_dir,
             backend_name,
             current_session,
             playback,
@@ -40,7 +41,7 @@ impl BackendState {
                         message: "Waiting for Google Sign-In window…".into(),
                     }),
                 );
-                match spawn_webview_sign_in().await {
+                match spawn_webview_sign_in(Some(auth_profile_dir.as_path())).await {
                     Ok(session) => {
                         finalize_sign_in(
                             session,
@@ -232,6 +233,7 @@ impl BackendState {
                 *current_session = None;
                 innertube.set_session(None);
                 let _ = store.clear();
+                let _ = std::fs::remove_dir_all(&*auth_profile_dir);
                 if let Some(db) = db {
                     let _ = db.clear_accounts().await;
                 }

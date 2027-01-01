@@ -42,10 +42,18 @@ impl KeyringSessionStore {
 }
 
 /// Strips non-essential tracking cookies and redundant account profiles before keyring storage
-/// (account metadata is persisted in SQLite and refreshed on startup).
+/// while preserving the active account summary (without large avatar URLs) so startup immediately
+/// displays the signed-in profile even offline or before online verification completes.
 fn compact_session_for_keyring(session: &AuthSession) -> AuthSession {
     let mut compact = session.clone();
-    compact.accounts.clear();
+    compact.accounts = session
+        .active_account()
+        .cloned()
+        .map(|mut acc| {
+            acc.avatar_url = None;
+            vec![acc]
+        })
+        .unwrap_or_default();
     compact.cookies.retain(|k, _| {
         let up = k.to_ascii_uppercase();
         up.contains("SID")
@@ -58,6 +66,11 @@ fn compact_session_for_keyring(session: &AuthSession) -> AuthSession {
             || up == "YSC"
             || up == "SOCS"
             || up == "CONSENT"
+            || up == "OSID"
+            || up == "LSID"
+            || up == "NID"
+            || up == "AEC"
+            || up == "GAPS"
     });
     compact
 }
@@ -210,5 +223,32 @@ mod tests {
         assert!(parts.len() >= 4);
         assert!(parts.iter().all(|p| p.len() <= MAX_KEYRING_CHUNK_BYTES));
         assert_eq!(parts.concat(), big);
+    }
+
+    #[test]
+    fn compact_preserves_active_account_and_essential_cookies() {
+        let mut cookies = std::collections::BTreeMap::new();
+        cookies.insert("SAPISID".into(), "abc".into());
+        cookies.insert("NID".into(), "nid_val".into());
+        cookies.insert("RANDOM_TRACKER".into(), "drop_me".into());
+        let mut session = AuthSession::from_cookies(cookies);
+        session.accounts.push(gt_core::AccountProfile {
+            name: "Listener".into(),
+            handle: Some("@listener".into()),
+            email: None,
+            avatar_url: Some("https://example.com/huge.png".into()),
+            auth_user: "0".into(),
+            page_id: None,
+            is_brand_account: false,
+            is_selected: true,
+        });
+
+        let compact = compact_session_for_keyring(&session);
+        assert!(compact.cookies.contains_key("SAPISID"));
+        assert!(compact.cookies.contains_key("NID"));
+        assert!(!compact.cookies.contains_key("RANDOM_TRACKER"));
+        assert_eq!(compact.accounts.len(), 1);
+        assert_eq!(compact.accounts[0].name, "Listener");
+        assert!(compact.accounts[0].avatar_url.is_none());
     }
 }

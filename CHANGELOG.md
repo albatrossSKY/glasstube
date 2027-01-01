@@ -2,6 +2,17 @@
 
 All notable changes to **GlassTube** are documented in this file.
 
+## [0.3.2] — 2027-01-01
+
+### Fixed
+- **Audio output stream compatibility on Windows headsets & chat endpoints (`gt-output`)**: Automatically negotiate across all device-supported sample formats (`F32`, `I32`, `I16`, `U16`, `F64`, `U32`, `U8`, `I8`), channel counts, and sample rates when `default_output_config()` fails WASAPI `build_output_stream` (fixes `The requested stream configuration is not supported by the device` on devices like SteelSeries Arctis Chat and Bluetooth HFP headsets), with automatic fallback to the OS default output device.
+- **Permanent YouTube Music login persistence across restarts & updates (`gt-auth`, `gt-innertube`, `gt-app`)**:
+  - Switched native WebView sign-in from ephemeral incognito mode to a persistent app-scoped profile directory (`auth_profile`, deleted only on explicit Sign Out) so Google issues long-lived desktop sessions instead of short-lived incognito cookies.
+  - Persisted rotated Google `Set-Cookie` tokens (`__Secure-1PSIDTS`, `SIDCC`, etc.) from live InnerTube traffic back to the OS keyring periodically and on shutdown, and preserved active account summaries + additional Google auth cookies (`OSID`, `LSID`, `NID`, `AEC`, `GAPS`).
+  - Added automatic cookie refresh (`GET https://music.youtube.com/`) and stale rotating-token fallback in `verify_and_discover_accounts`, and stopped automatically wiping OS keyring credentials on transient startup verification errors.
+
+---
+
 ## [0.3.1] — 2026-12-31
 
 ### Fixed

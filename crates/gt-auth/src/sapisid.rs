@@ -138,6 +138,9 @@ pub fn apply_set_cookie_headers(session: &mut AuthSession, headers: &HeaderMap) 
             updated = true;
         }
     }
+    if updated {
+        session.updated_at = Utc::now();
+    }
     updated
 }
 

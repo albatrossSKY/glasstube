@@ -12,7 +12,9 @@ pub use sapisid::{
     compute_sapisidhash,
 };
 pub use store::{KeyringSessionStore, MemorySessionStore, SessionStore};
-pub use verify::{parse_account_menu_response, verify_and_discover_accounts};
+pub use verify::{
+    parse_account_menu_response, refresh_session_cookies, verify_and_discover_accounts,
+};
 pub use webview::{AUTH_RESULT_PREFIX, run_auth_webview_process, spawn_webview_sign_in};
 
 #[derive(Debug, Error)]

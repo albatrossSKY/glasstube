@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use gt_auth::sapisid::{DESKTOP_USER_AGENT, YTM_ORIGIN};
 use gt_auth::{apply_set_cookie_headers, build_innertube_headers};
 use gt_core::{
@@ -23,6 +25,7 @@ const WEB_REMIX_VERSION: &str = "1.20260101.01.00";
 pub struct InnerTubeClient {
     http: reqwest::Client,
     session: RwLock<Option<AuthSession>>,
+    session_dirty: AtomicBool,
     visitor_data: RwLock<Option<String>>,
     hl: String,
     gl: String,
@@ -34,6 +37,7 @@ impl InnerTubeClient {
         Self {
             http,
             session: RwLock::new(session),
+            session_dirty: AtomicBool::new(false),
             visitor_data: RwLock::new(initial_visitor),
             hl: "en".to_string(),
             gl: "US".to_string(),
@@ -45,6 +49,16 @@ impl InnerTubeClient {
             *self.visitor_data.write() = Some(v);
         }
         *self.session.write() = session;
+        self.session_dirty.store(false, Ordering::Relaxed);
+    }
+
+    /// Returns a cloned `AuthSession` if Google rotated any cookies or visitor metadata since
+    /// the last persistence flush, clearing the dirty flag so callers can save it to the keyring.
+    pub fn take_session_if_dirty(&self) -> Option<AuthSession> {
+        if !self.session_dirty.swap(false, Ordering::AcqRel) {
+            return None;
+        }
+        self.session.read().clone()
     }
 
     pub fn is_authenticated(&self) -> bool {
@@ -125,11 +139,13 @@ impl InnerTubeClient {
             });
         }
 
-        // Capture any rotated Set-Cookie headers so the live session stays fresh.
+        // Capture any rotated Set-Cookie headers so the live session stays fresh and mark for keyring persistence.
         {
             let mut guard = self.session.write();
-            if let Some(sess) = guard.as_mut() {
-                apply_set_cookie_headers(sess, resp.headers());
+            if let Some(sess) = guard.as_mut()
+                && apply_set_cookie_headers(sess, resp.headers())
+            {
+                self.session_dirty.store(true, Ordering::Release);
             }
         }
 
@@ -140,6 +156,13 @@ impl InnerTubeClient {
             && !visitor.is_empty()
         {
             *self.visitor_data.write() = Some(visitor.to_string());
+            let mut guard = self.session.write();
+            if let Some(sess) = guard.as_mut()
+                && sess.visitor_data.as_deref() != Some(visitor)
+            {
+                sess.visitor_data = Some(visitor.to_string());
+                self.session_dirty.store(true, Ordering::Release);
+            }
         }
 
         Ok(json_val)

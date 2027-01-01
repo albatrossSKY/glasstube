@@ -2,7 +2,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{Device, FromSample, SampleFormat, SampleRate, SizedSample, Stream, StreamConfig};
+use cpal::{
+    BufferSize, Device, FromSample, SampleFormat, SampleRate, SizedSample, Stream, StreamConfig,
+    SupportedStreamConfigRange,
+};
 use gt_core::BitPerfectStatus;
 use rtrb::{Consumer, Producer, RingBuffer};
 use thiserror::Error;
@@ -143,8 +146,9 @@ pub fn open_output(
     open_output_with_mode(device_name, None, false, false, controls)
 }
 
-/// Cross-platform audio output opener supporting per-track native sample-rate locking
-/// and Bit-Perfect unity-gain diagnostics (WASAPI / ALSA `hw:` / CoreAudio).
+/// Cross-platform audio output opener supporting per-track native sample-rate locking,
+/// Bit-Perfect unity-gain diagnostics, and automatic format fallback (crucial on Windows WASAPI
+/// devices whose `default_output_config()` reports F32 while the endpoint only accepts I16/I32).
 pub fn open_output_with_mode(
     device_name: Option<&str>,
     preferred_sample_rate_hz: Option<u32>,
@@ -153,7 +157,7 @@ pub fn open_output_with_mode(
     controls: Arc<SharedOutputControls>,
 ) -> Result<AudioOutput, OutputError> {
     let host = cpal::default_host();
-    let device: Device = match device_name {
+    let primary_device: Device = match device_name {
         Some(target) => {
             let devices = host.output_devices().map_err(|_| OutputError::NoDevice)?;
             let mut matched = None;
@@ -168,86 +172,245 @@ pub fn open_output_with_mode(
         None => host.default_output_device().ok_or(OutputError::NoDevice)?,
     };
 
+    match open_on_device(
+        &primary_device,
+        preferred_sample_rate_hz,
+        bit_perfect_requested,
+        dsp_active,
+        Arc::clone(&controls),
+    ) {
+        Ok(out) => Ok(out),
+        Err(first_err) => {
+            // If an explicitly selected device failed completely (e.g. disconnected headset),
+            // attempt falling back to the system default device before surfacing an error.
+            if device_name.is_some()
+                && let Some(fallback_dev) = host.default_output_device()
+            {
+                let fallback_name = fallback_dev.name().unwrap_or_default();
+                if Some(fallback_name.as_str()) != device_name {
+                    warn!(
+                        failed_device = ?device_name,
+                        fallback = %fallback_name,
+                        error = %first_err,
+                        "selected audio device failed; falling back to system default output"
+                    );
+                    if let Ok(out) = open_on_device(
+                        &fallback_dev,
+                        preferred_sample_rate_hz,
+                        false,
+                        dsp_active,
+                        controls,
+                    ) {
+                        return Ok(out);
+                    }
+                }
+            }
+            Err(first_err)
+        }
+    }
+}
+
+fn format_rank(fmt: SampleFormat) -> u8 {
+    match fmt {
+        SampleFormat::F32 => 0,
+        SampleFormat::I32 => 1,
+        SampleFormat::I16 => 2,
+        SampleFormat::U16 => 3,
+        SampleFormat::F64 => 4,
+        SampleFormat::U32 => 5,
+        SampleFormat::U8 => 6,
+        SampleFormat::I8 => 7,
+        _ => 8,
+    }
+}
+
+fn pick_rate_for_range(range: &SupportedStreamConfigRange, preferred: Option<u32>) -> SampleRate {
+    let min = range.min_sample_rate().0;
+    let max = range.max_sample_rate().0;
+    if let Some(pref) = preferred
+        && pref >= min
+        && pref <= max
+    {
+        return SampleRate(pref);
+    }
+    for standard in [48_000, 44_100] {
+        if standard >= min && standard <= max {
+            return SampleRate(standard);
+        }
+    }
+    range.max_sample_rate()
+}
+
+fn open_on_device(
+    device: &Device,
+    preferred_sample_rate_hz: Option<u32>,
+    bit_perfect_requested: bool,
+    dsp_active: bool,
+    controls: Arc<SharedOutputControls>,
+) -> Result<AudioOutput, OutputError> {
     let actual_name = device
         .name()
         .unwrap_or_else(|_| "System Default".to_string());
-    let default_cfg = device
-        .default_output_config()
-        .map_err(|e| OutputError::Config(e.to_string()))?;
 
-    let mut sample_format = default_cfg.sample_format();
-    let mut stream_cfg: StreamConfig = default_cfg.into();
-    let mut matched_exact_rate =
-        preferred_sample_rate_hz.is_none_or(|target| target == stream_cfg.sample_rate.0);
+    let mut candidates: Vec<(SampleFormat, StreamConfig, bool)> = Vec::new();
+    let supported: Vec<SupportedStreamConfigRange> = device
+        .supported_output_configs()
+        .map(|it| it.collect())
+        .unwrap_or_default();
 
-    // When bit-perfect is requested, negotiate the track's exact native sample rate with the DAC.
-    if bit_perfect_requested
-        && let Some(target_sr) = preferred_sample_rate_hz
-        && let Ok(mut ranges) = device.supported_output_configs()
-        && let Some(matching) = ranges.find(|r| {
-            r.channels() >= 2
-                && r.min_sample_rate().0 <= target_sr
-                && r.max_sample_rate().0 >= target_sr
-        })
-    {
-        sample_format = matching.sample_format();
-        stream_cfg = matching.with_sample_rate(SampleRate(target_sr)).into();
-        matched_exact_rate = true;
+    // 1. If Bit-Perfect is requested, try matching the track's exact native sample rate first.
+    if bit_perfect_requested && let Some(target_sr) = preferred_sample_rate_hz {
+        let mut bp_ranges: Vec<&SupportedStreamConfigRange> = supported
+            .iter()
+            .filter(|r| {
+                r.channels() >= 2
+                    && r.min_sample_rate().0 <= target_sr
+                    && r.max_sample_rate().0 >= target_sr
+            })
+            .collect();
+        bp_ranges.sort_by_key(|r| format_rank(r.sample_format()));
+        for r in bp_ranges {
+            let mut cfg: StreamConfig = r.with_sample_rate(SampleRate(target_sr)).into();
+            cfg.buffer_size = BufferSize::Default;
+            candidates.push((r.sample_format(), cfg, true));
+        }
     }
 
-    let sample_rate_hz = stream_cfg.sample_rate.0;
-    let channels = stream_cfg.channels;
+    // 2. Try the OS-reported default output config (shared-mode mix format).
+    if let Ok(default_cfg) = device.default_output_config() {
+        let fmt = default_cfg.sample_format();
+        let mut cfg: StreamConfig = default_cfg.into();
+        cfg.buffer_size = BufferSize::Default;
+        let exact = preferred_sample_rate_hz.is_none_or(|t| t == cfg.sample_rate.0);
+        candidates.push((fmt, cfg, exact));
+    }
 
-    let bit_perfect_status = evaluate_bit_perfect_status(
-        bit_perfect_requested,
-        matched_exact_rate,
-        dsp_active,
-        sample_rate_hz,
-        preferred_sample_rate_hz,
-        &actual_name,
-    );
-    controls.set_bit_perfect_unity(bit_perfect_status.intact);
-
-    let (producer, consumer) = RingBuffer::<f32>::new(RING_BUFFER_SAMPLES);
-
-    let stream = match sample_format {
-        SampleFormat::F32 => {
-            build_stream::<f32>(&device, &stream_cfg, consumer, Arc::clone(&controls))?
+    // 3. Fallback across all supported output configs ranked by quality (F32 > I32 > I16 > U16 > U8)
+    // and channel preference (stereo before mono). This cleanly handles Windows WASAPI endpoints
+    // (such as Arctis Chat / Bluetooth Hands-Free) whose default_output_config reports F32 even
+    // though the endpoint only accepts I16 or U8!
+    let mut ranked: Vec<&SupportedStreamConfigRange> = supported.iter().collect();
+    ranked.sort_by_key(|r| {
+        let ch_penalty = if r.channels() == 2 {
+            0
+        } else if r.channels() > 2 {
+            1
+        } else {
+            2
+        };
+        (ch_penalty, format_rank(r.sample_format()))
+    });
+    for r in ranked {
+        let sr = pick_rate_for_range(r, preferred_sample_rate_hz);
+        let mut cfg: StreamConfig = r.with_sample_rate(sr).into();
+        cfg.buffer_size = BufferSize::Default;
+        let exact = preferred_sample_rate_hz.is_none_or(|t| t == cfg.sample_rate.0);
+        let duplicate = candidates.iter().any(|(f, c, _)| {
+            *f == r.sample_format()
+                && c.channels == cfg.channels
+                && c.sample_rate == cfg.sample_rate
+        });
+        if !duplicate {
+            candidates.push((r.sample_format(), cfg, exact));
         }
-        SampleFormat::I16 => {
-            build_stream::<i16>(&device, &stream_cfg, consumer, Arc::clone(&controls))?
-        }
-        SampleFormat::U16 => {
-            build_stream::<u16>(&device, &stream_cfg, consumer, Arc::clone(&controls))?
-        }
-        other => {
-            warn!(?other, "unsupported sample format, attempting f32 fallback");
-            build_stream::<f32>(&device, &stream_cfg, consumer, Arc::clone(&controls))?
-        }
-    };
+    }
 
-    stream
-        .play()
-        .map_err(|e| OutputError::PlayStream(e.to_string()))?;
+    if candidates.is_empty() {
+        return Err(OutputError::Config(format!(
+            "device '{actual_name}' reported no usable output configurations"
+        )));
+    }
 
-    info!(
-        device = %actual_name,
-        sample_rate_hz,
-        channels,
-        bit_perfect_intact = bit_perfect_status.intact,
-        reason = %bit_perfect_status.reason,
-        "opened cross-platform audio output stream"
-    );
+    let mut last_err = OutputError::Config("no compatible output stream format".into());
+    for (sample_format, stream_cfg, matched_exact_rate) in candidates {
+        let sample_rate_hz = stream_cfg.sample_rate.0;
+        let channels = stream_cfg.channels;
+        let bit_perfect_status = evaluate_bit_perfect_status(
+            bit_perfect_requested,
+            matched_exact_rate,
+            dsp_active,
+            sample_rate_hz,
+            preferred_sample_rate_hz,
+            &actual_name,
+        );
+        controls.set_bit_perfect_unity(bit_perfect_status.intact);
 
-    Ok(AudioOutput {
-        _stream: stream,
-        device_name: actual_name,
-        sample_rate_hz,
-        channels,
-        bit_perfect_status,
-        producer,
-        controls,
-    })
+        let (producer, consumer) = RingBuffer::<f32>::new(RING_BUFFER_SAMPLES);
+        match build_stream_for_format(
+            sample_format,
+            device,
+            &stream_cfg,
+            consumer,
+            Arc::clone(&controls),
+        ) {
+            Ok(stream) => match stream.play() {
+                Ok(()) => {
+                    info!(
+                        device = %actual_name,
+                        ?sample_format,
+                        sample_rate_hz,
+                        channels,
+                        bit_perfect_intact = bit_perfect_status.intact,
+                        reason = %bit_perfect_status.reason,
+                        "opened cross-platform audio output stream"
+                    );
+                    return Ok(AudioOutput {
+                        _stream: stream,
+                        device_name: actual_name,
+                        sample_rate_hz,
+                        channels,
+                        bit_perfect_status,
+                        producer,
+                        controls,
+                    });
+                }
+                Err(err) => {
+                    warn!(
+                        device = %actual_name,
+                        ?sample_format,
+                        sample_rate_hz,
+                        channels,
+                        "stream.play() failed, trying next audio format: {err}"
+                    );
+                    last_err = OutputError::PlayStream(err.to_string());
+                }
+            },
+            Err(err) => {
+                warn!(
+                    device = %actual_name,
+                    ?sample_format,
+                    sample_rate_hz,
+                    channels,
+                    "audio format rejected by device, trying next fallback: {err}"
+                );
+                last_err = err;
+            }
+        }
+    }
+
+    Err(last_err)
+}
+
+fn build_stream_for_format(
+    sample_format: SampleFormat,
+    device: &Device,
+    stream_cfg: &StreamConfig,
+    consumer: Consumer<f32>,
+    controls: Arc<SharedOutputControls>,
+) -> Result<Stream, OutputError> {
+    match sample_format {
+        SampleFormat::F32 => build_stream::<f32>(device, stream_cfg, consumer, controls),
+        SampleFormat::I16 => build_stream::<i16>(device, stream_cfg, consumer, controls),
+        SampleFormat::U16 => build_stream::<u16>(device, stream_cfg, consumer, controls),
+        SampleFormat::I32 => build_stream::<i32>(device, stream_cfg, consumer, controls),
+        SampleFormat::U32 => build_stream::<u32>(device, stream_cfg, consumer, controls),
+        SampleFormat::F64 => build_stream::<f64>(device, stream_cfg, consumer, controls),
+        SampleFormat::I8 => build_stream::<i8>(device, stream_cfg, consumer, controls),
+        SampleFormat::U8 => build_stream::<u8>(device, stream_cfg, consumer, controls),
+        other => Err(OutputError::BuildStream(format!(
+            "unsupported sample format {other:?}"
+        ))),
+    }
 }
 
 pub fn evaluate_bit_perfect_status(
@@ -419,5 +582,23 @@ mod tests {
         let mismatch = evaluate_bit_perfect_status(true, false, false, 48_000, Some(44_100), "DAC");
         assert!(!mismatch.intact);
         assert!(mismatch.reason.contains("Not intact"));
+    }
+
+    #[test]
+    #[ignore = "local hardware diagnostic"]
+    fn probe_local_audio_devices() {
+        let host = cpal::default_host();
+        if let Ok(devs) = host.output_devices() {
+            for dev in devs {
+                let name = dev.name().unwrap_or_default();
+                let res = open_output(Some(&name), Arc::new(SharedOutputControls::default()));
+                println!(
+                    "DEV: {name} => {:?}",
+                    res.as_ref()
+                        .map(|o| (&o.device_name, o.sample_rate_hz, o.channels))
+                );
+                assert!(res.is_ok(), "failed opening {name}: {:?}", res.err());
+            }
+        }
     }
 }

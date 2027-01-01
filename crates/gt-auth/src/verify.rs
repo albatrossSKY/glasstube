@@ -1,16 +1,52 @@
 use chrono::Utc;
 use gt_core::{AccountProfile, AuthSession};
+use reqwest::header::{ACCEPT_LANGUAGE, COOKIE, HeaderMap, HeaderValue, USER_AGENT};
 use serde_json::{Value, json};
 
 use crate::AuthError;
-use crate::sapisid::{apply_set_cookie_headers, build_innertube_headers};
+use crate::sapisid::{DESKTOP_USER_AGENT, apply_set_cookie_headers, build_innertube_headers};
 
 const ACCOUNT_MENU_ENDPOINT: &str =
     "https://music.youtube.com/youtubei/v1/account/account_menu?prettyPrint=false";
+const YTM_HOME_URL: &str = "https://music.youtube.com/";
 
-/// Verifies `session` live against YouTube Music's `account_menu` InnerTube endpoint
-/// and updates `session.accounts` + `session.visitor_data` with discovered profiles (including Brand Accounts).
-pub async fn verify_and_discover_accounts(
+/// Short-lived rotating Google cookies that can become stale between app launches even while
+/// the long-lived `SAPISID` / `SID` / `HSID` / `SSID` / `LOGIN_INFO` session remains valid.
+const ROTATING_SESSION_COOKIES: &[&str] = &[
+    "__Secure-1PSIDTS",
+    "__Secure-3PSIDTS",
+    "SIDCC",
+    "__Secure-1PSIDCC",
+    "__Secure-3PSIDCC",
+];
+
+/// Performs a lightweight GET to `https://music.youtube.com/` with the stored session cookies
+/// so Google can issue fresh rotated `Set-Cookie` tokens (`__Secure-1PSIDTS`, `SIDCC`, etc.).
+/// Returns `true` if any cookies were added or updated.
+pub async fn refresh_session_cookies(client: &reqwest::Client, session: &mut AuthSession) -> bool {
+    let mut headers = HeaderMap::new();
+    let Ok(cookie_val) = HeaderValue::from_str(&session.cookie_header()) else {
+        return false;
+    };
+    headers.insert(COOKIE, cookie_val);
+    headers.insert(USER_AGENT, HeaderValue::from_static(DESKTOP_USER_AGENT));
+    headers.insert(ACCEPT_LANGUAGE, HeaderValue::from_static("en-US,en;q=0.9"));
+
+    let Ok(resp) = client.get(YTM_HOME_URL).headers(headers).send().await else {
+        return false;
+    };
+    apply_set_cookie_headers(session, resp.headers())
+}
+
+fn strip_rotating_cookies(session: &AuthSession) -> AuthSession {
+    let mut cleaned = session.clone();
+    for key in ROTATING_SESSION_COOKIES {
+        cleaned.cookies.remove(*key);
+    }
+    cleaned
+}
+
+async fn post_account_menu(
     client: &reqwest::Client,
     session: &mut AuthSession,
 ) -> Result<Vec<AccountProfile>, AuthError> {
@@ -57,8 +93,51 @@ pub async fn verify_and_discover_accounts(
         session.visitor_data = Some(visitor.to_string());
     }
 
-    let accounts =
-        parse_account_menu_response(&payload, &session.auth_user, session.page_id.as_deref());
+    Ok(parse_account_menu_response(
+        &payload,
+        &session.auth_user,
+        session.page_id.as_deref(),
+    ))
+}
+
+/// Verifies `session` live against YouTube Music's `account_menu` InnerTube endpoint
+/// and updates `session.accounts` + `session.visitor_data` with discovered profiles (including Brand Accounts).
+///
+/// If the first attempt does not return an authenticated account header (often caused by stale
+/// short-lived rotating tokens such as `__Secure-1PSIDTS` or `SIDCC` after the app was closed
+/// overnight), automatically refreshes cookies via `music.youtube.com` and retries, and if still
+/// needed retries without stale rotating tokens before concluding the session is rejected.
+pub async fn verify_and_discover_accounts(
+    client: &reqwest::Client,
+    session: &mut AuthSession,
+) -> Result<Vec<AccountProfile>, AuthError> {
+    // Attempt 1: direct account_menu call with existing cookies.
+    let mut accounts = post_account_menu(client, session).await?;
+
+    // Attempt 2: refresh rotating cookies via music.youtube.com and retry.
+    if accounts.is_empty() {
+        let _ = refresh_session_cookies(client, session).await;
+        accounts = post_account_menu(client, session).await?;
+    }
+
+    // Attempt 3: strip stale rotating tokens so long-lived SAPISID/SID can authenticate cleanly.
+    if accounts.is_empty() {
+        let mut fallback_session = strip_rotating_cookies(session);
+        let fallback_accounts = post_account_menu(client, &mut fallback_session).await?;
+        if !fallback_accounts.is_empty() {
+            for key in ROTATING_SESSION_COOKIES {
+                session.cookies.remove(*key);
+            }
+            for (k, v) in fallback_session.cookies {
+                session.cookies.insert(k, v);
+            }
+            if fallback_session.visitor_data.is_some() {
+                session.visitor_data = fallback_session.visitor_data;
+            }
+            accounts = fallback_accounts;
+        }
+    }
+
     if accounts.is_empty() {
         return Err(AuthError::SessionRejected {
             status: 401,
@@ -273,5 +352,25 @@ mod tests {
         assert_eq!(accounts[1].name, "Maya Lo-Fi Studio");
         assert_eq!(accounts[1].page_id.as_deref(), Some("104455667788"));
         assert!(accounts[1].is_brand_account);
+    }
+
+    #[test]
+    fn strips_stale_rotating_cookies_without_touching_long_lived_auth() {
+        let mut cookies = std::collections::BTreeMap::new();
+        cookies.insert("SAPISID".into(), "long_lived_sapisid".into());
+        cookies.insert("SID".into(), "long_lived_sid".into());
+        cookies.insert("__Secure-1PSID".into(), "long_lived_1psid".into());
+        cookies.insert("__Secure-1PSIDTS".into(), "stale_1psidts".into());
+        cookies.insert("__Secure-3PSIDTS".into(), "stale_3psidts".into());
+        cookies.insert("SIDCC".into(), "stale_sidcc".into());
+        let session = AuthSession::from_cookies(cookies);
+
+        let cleaned = strip_rotating_cookies(&session);
+        assert!(cleaned.cookies.contains_key("SAPISID"));
+        assert!(cleaned.cookies.contains_key("SID"));
+        assert!(cleaned.cookies.contains_key("__Secure-1PSID"));
+        assert!(!cleaned.cookies.contains_key("__Secure-1PSIDTS"));
+        assert!(!cleaned.cookies.contains_key("__Secure-3PSIDTS"));
+        assert!(!cleaned.cookies.contains_key("SIDCC"));
     }
 }
