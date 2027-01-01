@@ -417,6 +417,86 @@ impl BackendState {
             AppCommand::CachePlaylistOffline(items) => {
                 playback.cache_playlist_offline(items, current_session.as_ref());
             }
+            AppCommand::TriggerCollection {
+                browse_id,
+                playlist_id,
+                title,
+                shuffle,
+                cache_offline,
+            } => {
+                let api = Arc::clone(innertube);
+                let tx_internal = cmd_tx_internal.clone();
+                let ev_tx = event_tx.clone();
+                let wk = Arc::clone(waker);
+                tokio::spawn(async move {
+                    let mut tracks: Vec<MediaItem> = Vec::new();
+                    let mut album_title_for_tags: Option<String> = None;
+
+                    if let Some(bid) = browse_id.as_deref()
+                        && let Ok(detail) = api.browse_detail(bid, None, None).await
+                    {
+                        if detail.header.kind == MediaKind::Album
+                            && !detail.header.title.trim().is_empty()
+                        {
+                            album_title_for_tags = Some(detail.header.title.clone());
+                        }
+                        tracks = detail
+                            .tracks
+                            .into_iter()
+                            .filter(|t| t.video_id.is_some())
+                            .collect();
+                    }
+
+                    if tracks.is_empty()
+                        && let Some(pid) = playlist_id.as_deref()
+                        && let Ok(wp) = api.get_watch_playlist(None, Some(pid), None, None).await
+                    {
+                        tracks = wp
+                            .tracks
+                            .into_iter()
+                            .filter(|t| t.video_id.is_some())
+                            .collect();
+                    }
+
+                    if tracks.is_empty() {
+                        emit(
+                            &ev_tx,
+                            &wk,
+                            AppEvent::Toast {
+                                message: format!("Could not load tracks for \"{title}\"."),
+                                is_error: true,
+                            },
+                        );
+                        return;
+                    }
+
+                    if let Some(alb) = album_title_for_tags {
+                        for t in &mut tracks {
+                            if !t
+                                .subtitle
+                                .to_ascii_lowercase()
+                                .contains(&alb.to_ascii_lowercase())
+                            {
+                                if t.subtitle.trim().is_empty() {
+                                    t.subtitle = alb.clone();
+                                } else {
+                                    t.subtitle = format!("{} · {alb}", t.subtitle);
+                                }
+                            }
+                        }
+                    }
+
+                    if cache_offline {
+                        let _ = tx_internal.send(AppCommand::CachePlaylistOffline(tracks));
+                    } else {
+                        let _ = tx_internal.send(AppCommand::PlayTrackList {
+                            items: tracks,
+                            start_index: 0,
+                            shuffle,
+                        });
+                    }
+                });
+            }
             AppCommand::RemoveOfflineEntry(video_id) => {
                 playback.remove_offline_entry(video_id);
             }

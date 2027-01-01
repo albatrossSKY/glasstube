@@ -1,4 +1,4 @@
-use gt_core::{AppCommand, LibraryTab, MediaItem, NavSection};
+use gt_core::{AppCommand, LibraryTab, MediaItem, MediaKind, NavSection};
 use rust_glass::context::Order;
 use rust_glass::input::Key;
 use rust_glass::prelude::*;
@@ -72,9 +72,17 @@ pub fn show_context_menu(app: &mut GlassTubeApp, ctx: &mut Context) {
 
     let item = &menu.item;
     let is_playable = item.kind.is_playable() && item.video_id.is_some();
+    let is_collection = !is_playable
+        && matches!(
+            item.kind,
+            MediaKind::Album | MediaKind::Playlist | MediaKind::Podcast
+        )
+        && (item.browse_id.is_some() || item.playlist_id.is_some());
     let (artist_name, _) = item.split_artist_and_meta();
     let has_artist = item.artist_browse_id.is_some()
-        || (is_playable && !artist_name.is_empty() && artist_name != item.kind.label());
+        || ((is_playable || is_collection)
+            && !artist_name.is_empty()
+            && artist_name != item.kind.label());
     let has_album = item.album_browse_id.is_some();
     let share_url = youtube_music_share_url(item);
     let can_add_playlist = is_playable && app.is_signed_in();
@@ -85,6 +93,8 @@ pub fn show_context_menu(app: &mut GlassTubeApp, ctx: &mut Context) {
         if can_add_playlist {
             row_count += 1;
         }
+    } else if is_collection {
+        row_count += 4; // Play Album/Playlist, Shuffle, Download Offline, Open Details
     } else {
         row_count += 1; // Open Details
     }
@@ -101,15 +111,31 @@ pub fn show_context_menu(app: &mut GlassTubeApp, ctx: &mut Context) {
         row_count += 1;
     }
 
-    let menu_w = 248.0_f32.min((ctx.screen.width() - 24.0).max(180.0));
-    let row_h = (ctx.theme.control_height * 0.88).max(32.0);
-    let picker_extra = if menu.show_playlist_picker && can_add_playlist {
-        136.0
+    let menu_w = 256.0_f32.min((ctx.screen.width() - 24.0).max(190.0));
+    let spacing = ctx.theme.spacing;
+    // Account accurately for panel padding, title + optional subtitle, top separator,
+    // optional bottom share separator, every small action button, and safe bottom margin.
+    let btn_h = (ctx.theme.control_height * 0.85).max(30.0);
+    let header_h = if item.subtitle.is_empty() { 48.0 } else { 70.0 };
+    let top_sep_h = 14.0 + spacing * 2.0;
+    let share_sep_h = if share_url.is_some() {
+        6.0 + spacing * 2.0
     } else {
         0.0
     };
-    let est_h = (66.0 + row_count as f32 * (row_h + 4.0) + picker_extra)
-        .min((ctx.screen.height() - 24.0).max(160.0));
+    let picker_extra = if menu.show_playlist_picker && can_add_playlist {
+        142.0
+    } else {
+        0.0
+    };
+    let est_h = (24.0
+        + header_h
+        + top_sep_h
+        + share_sep_h
+        + row_count as f32 * (btn_h + spacing)
+        + picker_extra
+        + 10.0)
+        .min((ctx.screen.height() - 24.0).max(180.0));
 
     let pad = 12.0;
     let x = menu
@@ -277,6 +303,50 @@ pub fn show_context_menu(app: &mut GlassTubeApp, ctx: &mut Context) {
                     }
                     app.show_immersive = false;
                     app.navigate_to(NavSection::SoundLab);
+                    close_menu = true;
+                }
+            } else if is_collection {
+                let kind_label = item.kind.label();
+                if menu_action_button(ui, Icon::Play, &format!("Play {kind_label}")) {
+                    app.send_command(AppCommand::TriggerCollection {
+                        browse_id: item.browse_id.clone(),
+                        playlist_id: item.playlist_id.clone(),
+                        title: item.title.clone(),
+                        shuffle: false,
+                        cache_offline: false,
+                    });
+                    close_menu = true;
+                }
+                if menu_action_button(ui, Icon::Flash, &format!("Shuffle {kind_label}")) {
+                    app.send_command(AppCommand::TriggerCollection {
+                        browse_id: item.browse_id.clone(),
+                        playlist_id: item.playlist_id.clone(),
+                        title: item.title.clone(),
+                        shuffle: true,
+                        cache_offline: false,
+                    });
+                    close_menu = true;
+                }
+                if menu_action_button(ui, Icon::Download, &format!("Download {kind_label}")) {
+                    app.send_command(AppCommand::TriggerCollection {
+                        browse_id: item.browse_id.clone(),
+                        playlist_id: item.playlist_id.clone(),
+                        title: item.title.clone(),
+                        shuffle: false,
+                        cache_offline: true,
+                    });
+                    ui.ctx.toast(
+                        Some(Icon::Download),
+                        format!(
+                            "Downloading {}: {}",
+                            kind_label,
+                            truncate_str(&item.title, 26)
+                        ),
+                    );
+                    close_menu = true;
+                }
+                if menu_action_button(ui, Icon::ChevronRight, "Open Details") {
+                    app.activate_item(item);
                     close_menu = true;
                 }
             } else if menu_action_button(ui, Icon::ChevronRight, "Open Details") {

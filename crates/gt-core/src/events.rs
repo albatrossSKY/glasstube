@@ -166,6 +166,15 @@ pub enum AppCommand {
     CacheTrackOffline(MediaItem),
     /// Pins (downloads) an entire track list (playlist/album) into offline cache.
     CachePlaylistOffline(Vec<MediaItem>),
+    /// Resolves an Album or Playlist card by `browse_id` / `playlist_id` and either plays,
+    /// shuffles, or downloads all of its tracks offline directly from a context menu.
+    TriggerCollection {
+        browse_id: Option<String>,
+        playlist_id: Option<String>,
+        title: String,
+        shuffle: bool,
+        cache_offline: bool,
+    },
     /// Removes an entry from the offline cache.
     RemoveOfflineEntry(String),
     /// Clears all non-pinned predictive cache files.

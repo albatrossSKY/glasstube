@@ -2,6 +2,15 @@
 
 All notable changes to **GlassTube** are documented in this file.
 
+## [0.3.7] — 2027-01-01
+
+### Fixed & Improved
+- **Right-click context menu clipping & richer Album/Playlist actions (`gt-ui`, `gt-core`, `gt-app`)**:
+  - Fixed context menu height calculation (accounting accurately for panel padding, header + subtitle, separators, and theme spacing) so bottom actions like **Copy YouTube Music Link** are never clipped on shorter menus.
+  - Expanded right-click menus on **Album**, **Playlist**, and **Podcast** cards to include **Play**, **Shuffle**, and **Download Offline** in addition to **Open Details**, **Go to Artist**, and **Copy YouTube Music Link**.
+
+---
+
 ## [0.3.6] — 2027-01-01
 
 ### Added
