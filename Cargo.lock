@@ -2112,7 +2112,7 @@ dependencies = [
 
 [[package]]
 name = "gt-app"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2150,7 +2150,7 @@ dependencies = [
 
 [[package]]
 name = "gt-artwork"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "anyhow",
  "gt-core",
@@ -2164,7 +2164,7 @@ dependencies = [
 
 [[package]]
 name = "gt-audio"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "anyhow",
  "gt-core",
@@ -2181,7 +2181,7 @@ dependencies = [
 
 [[package]]
 name = "gt-auth"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2192,6 +2192,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha1 0.10.7",
+ "sha2 0.10.9",
  "tao",
  "thiserror 2.0.27",
  "tokio",
@@ -2202,7 +2203,7 @@ dependencies = [
 
 [[package]]
 name = "gt-cast"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2230,7 +2231,7 @@ dependencies = [
 
 [[package]]
 name = "gt-config"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "anyhow",
  "directories",
@@ -2243,7 +2244,7 @@ dependencies = [
 
 [[package]]
 name = "gt-core"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "chrono",
  "serde",
@@ -2252,7 +2253,7 @@ dependencies = [
 
 [[package]]
 name = "gt-db"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2266,7 +2267,7 @@ dependencies = [
 
 [[package]]
 name = "gt-dsp"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "gt-core",
  "rustfft",
@@ -2275,7 +2276,7 @@ dependencies = [
 
 [[package]]
 name = "gt-innertube"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "anyhow",
  "gt-auth",
@@ -2291,7 +2292,7 @@ dependencies = [
 
 [[package]]
 name = "gt-integrations"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2312,7 +2313,7 @@ dependencies = [
 
 [[package]]
 name = "gt-local"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "anyhow",
  "gt-core",
@@ -2326,7 +2327,7 @@ dependencies = [
 
 [[package]]
 name = "gt-lyrics"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "anyhow",
  "gt-core",
@@ -2341,7 +2342,7 @@ dependencies = [
 
 [[package]]
 name = "gt-output"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "cpal",
  "gt-core",
@@ -2352,7 +2353,7 @@ dependencies = [
 
 [[package]]
 name = "gt-platform"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "anyhow",
  "gt-core",
@@ -2366,7 +2367,7 @@ dependencies = [
 
 [[package]]
 name = "gt-resolver"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2384,7 +2385,7 @@ dependencies = [
 
 [[package]]
 name = "gt-tests"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "gt-artwork",
  "gt-audio",
@@ -2412,7 +2413,7 @@ dependencies = [
 
 [[package]]
 name = "gt-ui"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "chrono",
  "gt-config",
@@ -2429,7 +2430,7 @@ dependencies = [
 
 [[package]]
 name = "gt-video"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "anyhow",
  "gt-core",
@@ -2442,7 +2443,7 @@ dependencies = [
 
 [[package]]
 name = "gt-visualizer"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "bytemuck",
  "gt-core",

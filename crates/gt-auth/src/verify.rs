@@ -24,6 +24,14 @@ const ROTATING_SESSION_COOKIES: &[&str] = &[
 /// so Google can issue fresh rotated `Set-Cookie` tokens (`__Secure-1PSIDTS`, `SIDCC`, etc.).
 /// Returns `true` if any cookies were added or updated.
 pub async fn refresh_session_cookies(client: &reqwest::Client, session: &mut AuthSession) -> bool {
+    refresh_session_cookies_at(client, session, YTM_HOME_URL).await
+}
+
+async fn refresh_session_cookies_at(
+    client: &reqwest::Client,
+    session: &mut AuthSession,
+    home_url: &str,
+) -> bool {
     let mut headers = HeaderMap::new();
     let Ok(cookie_val) = HeaderValue::from_str(&session.cookie_header()) else {
         return false;
@@ -32,7 +40,7 @@ pub async fn refresh_session_cookies(client: &reqwest::Client, session: &mut Aut
     headers.insert(USER_AGENT, HeaderValue::from_static(DESKTOP_USER_AGENT));
     headers.insert(ACCEPT_LANGUAGE, HeaderValue::from_static("en-US,en;q=0.9"));
 
-    let Ok(resp) = client.get(YTM_HOME_URL).headers(headers).send().await else {
+    let Ok(resp) = client.get(home_url).headers(headers).send().await else {
         return false;
     };
     apply_set_cookie_headers(session, resp.headers())
@@ -46,9 +54,90 @@ fn strip_rotating_cookies(session: &AuthSession) -> AuthSession {
     cleaned
 }
 
+/// Merges freshly discovered YouTube Music accounts with previously known accounts by `stable_id()`
+/// (`auth_user:page_id`) so switching to a Brand Account or refreshing cookies never loses
+/// non-active accounts, while keeping metadata fresh and normalizing `is_selected` cleanly.
+pub fn merge_discovered_accounts(
+    existing: &[AccountProfile],
+    discovered: &[AccountProfile],
+    active_auth_user: &str,
+    active_page_id: Option<&str>,
+) -> Vec<AccountProfile> {
+    let mut merged: Vec<AccountProfile> = Vec::new();
+
+    for acc in discovered {
+        if let Some(slot) = merged.iter_mut().find(|e| e.stable_id() == acc.stable_id()) {
+            if !acc.name.trim().is_empty() {
+                slot.name = acc.name.clone();
+            }
+            if acc.handle.is_some() {
+                slot.handle = acc.handle.clone();
+            }
+            if acc.email.is_some() {
+                slot.email = acc.email.clone();
+            }
+            if acc.avatar_url.is_some() {
+                slot.avatar_url = acc.avatar_url.clone();
+            }
+        } else {
+            merged.push(acc.clone());
+        }
+    }
+
+    // Preserve any previously known accounts (e.g., personal account or secondary Brand Accounts)
+    // that YouTube's compact `account_menu` header omitted during this call, and backfill missing
+    // metadata like `avatar_url`/`email` if the fresh response omitted them.
+    for prev in existing {
+        if let Some(slot) = merged
+            .iter_mut()
+            .find(|e| e.stable_id() == prev.stable_id())
+        {
+            if slot.avatar_url.is_none() && prev.avatar_url.is_some() {
+                slot.avatar_url = prev.avatar_url.clone();
+            }
+            if slot.handle.is_none() && prev.handle.is_some() {
+                slot.handle = prev.handle.clone();
+            }
+            if slot.email.is_none() && prev.email.is_some() {
+                slot.email = prev.email.clone();
+            }
+        } else {
+            let mut preserved = prev.clone();
+            preserved.is_selected = false;
+            merged.push(preserved);
+        }
+    }
+
+    // Normalize `is_selected` so strictly the active `(auth_user, page_id)` is marked selected.
+    let mut matched_active = false;
+    for acc in &mut merged {
+        let is_active =
+            acc.auth_user == active_auth_user && acc.page_id.as_deref() == active_page_id;
+        acc.is_selected = is_active;
+        if is_active {
+            matched_active = true;
+        }
+    }
+    if !matched_active && !merged.is_empty() {
+        merged[0].is_selected = true;
+    }
+
+    // Keep the active account first for deterministic UI presentation.
+    merged.sort_by(|a, b| {
+        b.is_selected.cmp(&a.is_selected).then_with(|| {
+            a.name
+                .to_ascii_lowercase()
+                .cmp(&b.name.to_ascii_lowercase())
+        })
+    });
+
+    merged
+}
+
 async fn post_account_menu(
     client: &reqwest::Client,
     session: &mut AuthSession,
+    endpoint: &str,
 ) -> Result<Vec<AccountProfile>, AuthError> {
     let headers = build_innertube_headers(session)?;
 
@@ -64,7 +153,7 @@ async fn post_account_menu(
     });
 
     let resp = client
-        .post(ACCOUNT_MENU_ENDPOINT)
+        .post(endpoint)
         .headers(headers)
         .json(&body)
         .send()
@@ -88,7 +177,7 @@ async fn post_account_menu(
     if let Some(visitor) = payload
         .pointer("/responseContext/visitorData")
         .and_then(Value::as_str)
-        && !visitor.is_empty()
+        .filter(|v| !v.is_empty())
     {
         session.visitor_data = Some(visitor.to_string());
     }
@@ -101,29 +190,42 @@ async fn post_account_menu(
 }
 
 /// Verifies `session` live against YouTube Music's `account_menu` InnerTube endpoint
-/// and updates `session.accounts` + `session.visitor_data` with discovered profiles (including Brand Accounts).
-///
-/// If the first attempt does not return an authenticated account header (often caused by stale
-/// short-lived rotating tokens such as `__Secure-1PSIDTS` or `SIDCC` after the app was closed
-/// overnight), automatically refreshes cookies via `music.youtube.com` and retries, and if still
-/// needed retries without stale rotating tokens before concluding the session is rejected.
+/// and updates `session.accounts` + `session.visitor_data` with discovered profiles (including Brand Accounts),
+/// preserving previously discovered accounts when YouTube returns a single-account header.
 pub async fn verify_and_discover_accounts(
     client: &reqwest::Client,
     session: &mut AuthSession,
 ) -> Result<Vec<AccountProfile>, AuthError> {
+    verify_and_discover_accounts_with_endpoints(
+        client,
+        session,
+        ACCOUNT_MENU_ENDPOINT,
+        YTM_HOME_URL,
+    )
+    .await
+}
+
+/// Endpoint-configurable variant of [`verify_and_discover_accounts`] for deterministic mock-server testing.
+pub async fn verify_and_discover_accounts_with_endpoints(
+    client: &reqwest::Client,
+    session: &mut AuthSession,
+    account_menu_url: &str,
+    home_url: &str,
+) -> Result<Vec<AccountProfile>, AuthError> {
     // Attempt 1: direct account_menu call with existing cookies.
-    let mut accounts = post_account_menu(client, session).await?;
+    let mut accounts = post_account_menu(client, session, account_menu_url).await?;
 
     // Attempt 2: refresh rotating cookies via music.youtube.com and retry.
     if accounts.is_empty() {
-        let _ = refresh_session_cookies(client, session).await;
-        accounts = post_account_menu(client, session).await?;
+        let _ = refresh_session_cookies_at(client, session, home_url).await;
+        accounts = post_account_menu(client, session, account_menu_url).await?;
     }
 
     // Attempt 3: strip stale rotating tokens so long-lived SAPISID/SID can authenticate cleanly.
     if accounts.is_empty() {
         let mut fallback_session = strip_rotating_cookies(session);
-        let fallback_accounts = post_account_menu(client, &mut fallback_session).await?;
+        let fallback_accounts =
+            post_account_menu(client, &mut fallback_session, account_menu_url).await?;
         if !fallback_accounts.is_empty() {
             for key in ROTATING_SESSION_COOKIES {
                 session.cookies.remove(*key);
@@ -145,9 +247,15 @@ pub async fn verify_and_discover_accounts(
         });
     }
 
-    session.accounts = accounts.clone();
+    let merged = merge_discovered_accounts(
+        &session.accounts,
+        &accounts,
+        &session.auth_user,
+        session.page_id.as_deref(),
+    );
+    session.accounts = merged.clone();
     session.updated_at = Utc::now();
-    Ok(accounts)
+    Ok(merged)
 }
 
 /// Pure parser for YouTube Music `account_menu` JSON responses (extracts primary & Brand Accounts).
@@ -372,5 +480,175 @@ mod tests {
         assert!(!cleaned.cookies.contains_key("__Secure-1PSIDTS"));
         assert!(!cleaned.cookies.contains_key("__Secure-3PSIDTS"));
         assert!(!cleaned.cookies.contains_key("SIDCC"));
+    }
+
+    #[tokio::test]
+    async fn cookie_rotation_retry_and_multi_account_switch_preserve_all_profiles() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            for _ in 0..16 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    let cookie_hdr = req
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .starts_with("cookie:")
+                                .then(|| l.split_once(':').unwrap().1.trim().to_string())
+                        })
+                        .unwrap_or_default();
+                    let page_id_hdr = req.lines().find_map(|l| {
+                        l.to_ascii_lowercase()
+                            .starts_with("x-goog-pageid:")
+                            .then(|| l.split_once(':').unwrap().1.trim().to_string())
+                    });
+
+                    if first.starts_with("GET /home") {
+                        // Home refresh rotates __Secure-1PSIDTS to a fresh token!
+                        let resp = "HTTP/1.1 200 OK\r\n\
+                                    Set-Cookie: __Secure-1PSIDTS=fresh_ts_v2; Path=/; Secure\r\n\
+                                    Set-Cookie: SIDCC=fresh_sidcc_v2; Path=/; Secure\r\n\
+                                    Content-Length: 2\r\nConnection: close\r\n\r\nOK";
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        return;
+                    }
+
+                    // Reject stale rotating token on first attempt to prove automatic refresh retry!
+                    if cookie_hdr.contains("stale_ts_v1") {
+                        let empty = r#"{"responseContext":{"visitorData":"VD_STALE"}}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            empty.len(),
+                            empty
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        return;
+                    }
+
+                    // If Brand Account pageId is active, simulate YouTube's single-account header
+                    // (proving merge_discovered_accounts preserves the personal account too!).
+                    let payload = if page_id_hdr.as_deref() == Some("104455667788") {
+                        json!({
+                            "responseContext": { "visitorData": "VD_BRAND_2" },
+                            "actions": [{
+                                "openPopupAction": {
+                                    "popup": {
+                                        "multiPageMenuRenderer": {
+                                            "header": {
+                                                "activeAccountHeaderRenderer": {
+                                                    "accountName": { "simpleText": "Maya Lo-Fi Studio" },
+                                                    "channelHandle": { "simpleText": "@mayalofi" }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }]
+                        })
+                    } else {
+                        json!({
+                            "responseContext": { "visitorData": "VD_PRIMARY_1" },
+                            "actions": [{
+                                "openPopupAction": {
+                                    "popup": {
+                                        "multiPageMenuRenderer": {
+                                            "header": {
+                                                "activeAccountHeaderRenderer": {
+                                                    "accountName": { "runs": [{ "text": "Maya Lin" }] },
+                                                    "channelHandle": { "simpleText": "@mayalin" },
+                                                    "email": { "simpleText": "maya@example.com" }
+                                                }
+                                            },
+                                            "sections": [{
+                                                "accountItemRenderer": {
+                                                    "accountName": { "simpleText": "Maya Lo-Fi Studio" },
+                                                    "accountByline": { "simpleText": "@mayalofi" },
+                                                    "isSelected": false,
+                                                    "serviceEndpoint": {
+                                                        "selectActiveIdentityEndpoint": {
+                                                            "supportedTokens": [{
+                                                                "pageIdToken": { "pageId": "104455667788" }
+                                                            }]
+                                                        }
+                                                    }
+                                                }
+                                            }]
+                                        }
+                                    }
+                                }
+                            }]
+                        })
+                    };
+                    let body = payload.to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nSet-Cookie: SIDCC=rotated_menu_v3; Path=/; Secure\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let mut cookies = std::collections::BTreeMap::new();
+        cookies.insert("SAPISID".into(), "core_sapisid".into());
+        cookies.insert("__Secure-1PSIDTS".into(), "stale_ts_v1".into());
+        let mut session = AuthSession::from_cookies(cookies);
+
+        let http = reqwest::Client::new();
+        let menu_url = format!("http://{addr}/account_menu");
+        let home_url = format!("http://{addr}/home");
+
+        // 1. Initial verification hits stale_ts_v1 -> automatically refreshes at /home -> succeeds with rotated tokens!
+        let accounts =
+            verify_and_discover_accounts_with_endpoints(&http, &mut session, &menu_url, &home_url)
+                .await
+                .expect("should auto-refresh rotating cookie and discover both accounts");
+        assert_eq!(accounts.len(), 2);
+        assert_eq!(
+            session.cookies.get("__Secure-1PSIDTS").map(String::as_str),
+            Some("fresh_ts_v2")
+        );
+        assert_eq!(
+            session.cookies.get("SIDCC").map(String::as_str),
+            Some("rotated_menu_v3")
+        );
+        assert_eq!(session.active_account().unwrap().name, "Maya Lin");
+
+        // 2. Switch to Brand Account (mock returns ONLY the Brand Account header) -> Personal account MUST be preserved!
+        session.page_id = Some("104455667788".into());
+        let after_switch =
+            verify_and_discover_accounts_with_endpoints(&http, &mut session, &menu_url, &home_url)
+                .await
+                .expect("brand account switch");
+        assert_eq!(
+            after_switch.len(),
+            2,
+            "must retain both personal and brand profiles"
+        );
+        assert_eq!(session.active_account().unwrap().name, "Maya Lo-Fi Studio");
+        assert!(
+            after_switch
+                .iter()
+                .any(|a| a.name == "Maya Lin" && !a.is_selected)
+        );
+        assert!(
+            after_switch
+                .iter()
+                .any(|a| a.name == "Maya Lo-Fi Studio" && a.is_selected)
+        );
+
+        server.abort();
     }
 }

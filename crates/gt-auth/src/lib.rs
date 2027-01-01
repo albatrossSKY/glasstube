@@ -11,9 +11,13 @@ pub use sapisid::{
     YTM_ORIGIN, apply_set_cookie_headers, build_authorization_header, build_innertube_headers,
     compute_sapisidhash,
 };
-pub use store::{KeyringSessionStore, MemorySessionStore, SessionStore};
+pub use store::{
+    ChunkedSessionStore, KeyringKvBackend, KeyringSessionStore, MemorySessionStore,
+    OsKeyringBackend, SessionStore, compact_session_for_keyring,
+};
 pub use verify::{
-    parse_account_menu_response, refresh_session_cookies, verify_and_discover_accounts,
+    merge_discovered_accounts, parse_account_menu_response, refresh_session_cookies,
+    verify_and_discover_accounts, verify_and_discover_accounts_with_endpoints,
 };
 pub use webview::{AUTH_RESULT_PREFIX, run_auth_webview_process, spawn_webview_sign_in};
 

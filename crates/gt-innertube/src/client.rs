@@ -47,6 +47,8 @@ impl InnerTubeClient {
     pub fn set_session(&self, session: Option<AuthSession>) {
         if let Some(v) = session.as_ref().and_then(|s| s.visitor_data.clone()) {
             *self.visitor_data.write() = Some(v);
+        } else if session.is_none() {
+            *self.visitor_data.write() = None;
         }
         *self.session.write() = session;
         self.session_dirty.store(false, Ordering::Relaxed);

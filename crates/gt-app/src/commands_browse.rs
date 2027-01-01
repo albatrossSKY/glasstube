@@ -187,10 +187,14 @@ impl BackendState {
                 session.page_id = page_id;
                 match verify_and_discover_accounts(http, &mut session).await {
                     Ok(accounts) => {
-                        let _ = store.save(&session);
+                        if let Err(err) = store.save(&session) {
+                            warn!("account switched but keyring save failed: {err}");
+                        }
                         if let Some(db) = db {
                             let _ = db.save_accounts(&accounts).await;
                         }
+                        detail_cache.lock().clear();
+                        playback.invalidate_resolver_cache();
                         let active = session.active_account().cloned();
                         let active_name = active
                             .as_ref()
@@ -232,10 +236,18 @@ impl BackendState {
             AppCommand::SignOut => {
                 *current_session = None;
                 innertube.set_session(None);
-                let _ = store.clear();
-                let _ = std::fs::remove_dir_all(&*auth_profile_dir);
+                detail_cache.lock().clear();
+                playback.invalidate_resolver_cache();
+                if let Err(err) = store.clear() {
+                    warn!("keyring clear reported an error during sign-out: {err}");
+                }
+                if auth_profile_dir.exists()
+                    && let Err(err) = std::fs::remove_dir_all(&*auth_profile_dir)
+                {
+                    warn!("could not remove auth_profile directory on sign-out: {err}");
+                }
                 if let Some(db) = db {
-                    let _ = db.clear_accounts().await;
+                    let _ = db.clear_user_caches().await;
                 }
                 emit(
                     event_tx,
@@ -246,7 +258,8 @@ impl BackendState {
                     event_tx,
                     waker,
                     AppEvent::Toast {
-                        message: "Signed out and cleared keyring credentials.".into(),
+                        message: "Signed out and scrubbed all local credentials & account caches."
+                            .into(),
                         is_error: false,
                     },
                 );

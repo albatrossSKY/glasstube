@@ -178,24 +178,32 @@ pub(crate) async fn run_backend_loop(cfg: BackendStartConfig) {
     let auth_profile_dir = paths.data_dir.join("auth_profile");
     let offline_cache_dir = paths.offline_cache_dir();
 
-    // Hydrate cached accounts from SQLite immediately so the signed-in header shows the user's
-    // name and avatar right away (even offline or if Google temporarily rotates cookies).
-    if let Some(session) = initial_session.as_mut()
-        && let Some(db) = &db
-        && let Ok(cached_accounts) = db.list_accounts().await
-        && !cached_accounts.is_empty()
-    {
-        session.accounts = cached_accounts.clone();
-        let active = session.active_account().cloned();
-        emit(
-            &event_tx,
-            &waker,
-            AppEvent::AuthChanged(AuthStatus::SignedIn {
-                active_account: active,
-                accounts: cached_accounts,
-                keyring_backend: backend_name.clone(),
-            }),
+    // Hydrate cached accounts from SQLite merged with keyring accounts immediately so the
+    // signed-in header shows all personal & Brand Accounts right away (even offline or during rotation).
+    if let Some(session) = initial_session.as_mut() {
+        let cached_accounts = match &db {
+            Some(db) => db.list_accounts().await.unwrap_or_default(),
+            None => Vec::new(),
+        };
+        let merged = gt_auth::merge_discovered_accounts(
+            &session.accounts,
+            &cached_accounts,
+            &session.auth_user,
+            session.page_id.as_deref(),
         );
+        if !merged.is_empty() {
+            session.accounts = merged.clone();
+            let active = session.active_account().cloned();
+            emit(
+                &event_tx,
+                &waker,
+                AppEvent::AuthChanged(AuthStatus::SignedIn {
+                    active_account: active,
+                    accounts: merged,
+                    keyring_backend: backend_name.clone(),
+                }),
+            );
+        }
     }
 
     // Silently refresh stored session metadata and rotated cookies on startup.

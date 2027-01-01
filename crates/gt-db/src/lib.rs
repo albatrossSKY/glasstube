@@ -117,18 +117,36 @@ impl Database {
         Ok(row.map(|r| r.get::<String, _>(0)))
     }
 
-    /// Replaces the cached list of discovered Google / Brand Accounts.
+    /// Upserts discovered Google / Brand Accounts without destructively wiping previously known
+    /// non-active accounts when YouTube returns a single-account header, while keeping `is_selected`
+    /// accurately synchronized.
     pub async fn save_accounts(&self, accounts: &[AccountProfile]) -> Result<()> {
+        if accounts.is_empty() {
+            return Ok(());
+        }
         let mut tx = self.pool.begin().await?;
-        sqlx::query("DELETE FROM accounts")
-            .execute(&mut *tx)
-            .await?;
+        let has_selected = accounts.iter().any(|a| a.is_selected);
+        if has_selected {
+            sqlx::query("UPDATE accounts SET is_selected = 0")
+                .execute(&mut *tx)
+                .await?;
+        }
         let now = Utc::now().to_rfc3339();
         for acc in accounts {
             sqlx::query(
                 "INSERT INTO accounts
                  (stable_id, name, handle, email, avatar_url, auth_user, page_id, is_brand_account, is_selected, updated_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 ON CONFLICT(stable_id) DO UPDATE SET
+                   name = CASE WHEN TRIM(excluded.name) != '' THEN excluded.name ELSE accounts.name END,
+                   handle = COALESCE(excluded.handle, accounts.handle),
+                   email = COALESCE(excluded.email, accounts.email),
+                   avatar_url = COALESCE(excluded.avatar_url, accounts.avatar_url),
+                   auth_user = excluded.auth_user,
+                   page_id = excluded.page_id,
+                   is_brand_account = excluded.is_brand_account,
+                   is_selected = excluded.is_selected,
+                   updated_at = excluded.updated_at",
             )
             .bind(acc.stable_id())
             .bind(&acc.name)
@@ -177,6 +195,19 @@ impl Database {
         sqlx::query("DELETE FROM accounts")
             .execute(&self.pool)
             .await?;
+        Ok(())
+    }
+
+    /// Scrubs all account-scoped cached records (`accounts`, `release_radar_cache`,
+    /// `discovery_hub_cache`) on explicit Sign Out so zero account state leaks between users.
+    pub async fn clear_user_caches(&self) -> Result<()> {
+        self.clear_accounts().await?;
+        let _ = sqlx::query("DELETE FROM release_radar_cache")
+            .execute(&self.pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM discovery_hub_cache")
+            .execute(&self.pool)
+            .await;
         Ok(())
     }
 

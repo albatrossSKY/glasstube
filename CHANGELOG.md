@@ -2,6 +2,21 @@
 
 All notable changes to **GlassTube** are documented in this file.
 
+## [0.5.2] — 2027-01-01
+
+### Hardened (Milestone 23 — Authentication Security & Multi-Account Persistence)
+- **Transactional Copy-on-Write OS Keyring Store (`gt-auth`)**:
+  - Upgraded `KeyringSessionStore` (`ChunkedSessionStore<B>`) to **two-slot copy-on-write v2 chunked persistence** (`g0`/`g1` alternating slots) with a **SHA-256 integrity digest** in the root manifest.
+  - Interrupted credential saves mid-chunk roll back shadow chunks cleanly without touching the committed slot, preventing half-written keyring corruption; legacy v1 single-entry and chunked manifests load seamlessly and upgrade automatically on next save.
+  - Hardened `apply_set_cookie_headers` to reject control characters and safely evict expired short-lived rotating cookies (`Max-Age=0` / `EXPIRED`) without ever blanking long-lived `SAPISID` / `SID` credentials.
+  - Hardened `SignOut` cleanup across `gt-auth`, `gt-db`, and `gt-app` to scrub root + all legacy/v2 keyring slots, remove the WebView `auth_profile` directory, clear SQLite account/radar/discovery caches, and invalidate in-memory `InnerTubeClient`, detail, and stream resolver caches.
+- **Multi-Account Persistence Across Restarts & Rotations (`gt-auth`, `gt-db`, `gt-app`)**:
+  - Fixed `compact_session_for_keyring` so **all** discovered personal & Brand Accounts (up to 16) survive keyring saves instead of keeping only the active profile.
+  - Added `merge_discovered_accounts` and non-destructive SQLite `ON CONFLICT(stable_id) DO UPDATE` account upserts so switching to a Brand Account or refreshing rotated cookies never erases non-active profiles, while keeping `is_selected` and avatars synchronized across restarts.
+  - Added deterministic fault-injection, mock-HTTP cookie rotation, multi-account switch/restart, and Sign Out scrubbing tests in `gt-auth` and `gt-tests`.
+
+---
+
 ## [0.5.1] — 2027-01-01
 
 ### Hardened (Milestone 22 — Playback Reliability & Mature Casting HTTP Proxy)

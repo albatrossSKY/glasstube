@@ -22,7 +22,12 @@
 
 ---
 
-## What's New in v0.5.1
+## What's New in v0.5.2
+
+- **Authentication Security & Crash-Safe Keyring (`gt-auth`, `gt-app`)**: Upgraded OS Keyring storage to **two-slot copy-on-write transactional chunking with SHA-256 verification** so interrupted saves never corrupt stored credentials; hardened `Set-Cookie` rotation/eviction and complete Sign Out scrubbing across keyring slots, WebView `auth_profile`, SQLite account caches, and stream resolver caches.
+- **Multi-Account Persistence Across Restarts (`gt-auth`, `gt-db`, `gt-app`)**: Preserved all personal & Brand Accounts across keyring compaction, single-account YouTube header refreshes, cookie rotations, and app restarts via non-destructive SQLite upserts and `merge_discovered_accounts`.
+
+## Highlights from v0.5.1
 
 - **Hardened YouTube Playback Reliability (`gt-resolver`, `gt-audio`, `gt-app`)**: Expanded to a **6-client InnerTube fallback chain** (`IOS_PRODUCER`, `ANDROID_VR`, `TV_EMBED`, `ANDROID_MUSIC`, `IOS`, `WEB_REMIX`) with automatic `visitorData` caching, per-client adaptive cooldowns, transient chunk retry/backoff (`429`/`5xx`), and transparent mid-stream `403`/`410` client-switching recovery.
 - **Mature `hyper` 1.x Casting HTTP Proxy (`gt-cast`)**: Replaced the hand-rolled TCP HTTP parser with a production `hyper` 1.x HTTP/1.1 streaming server featuring strict RFC 9110 `Range` handling (`206`, suffix/open-ended ranges, `416 Range Not Satisfiable`), Slowloris header & upstream idle timeouts, bounded connection concurrency (`503` overload protection), and constant-time stream-token validation.
@@ -249,7 +254,7 @@ cargo build --release --locked -p gt-app
 | `gt-core` | Shared domain models, events, Playlist Intelligence, Discovery Engine, DSP/local/ecosystem/theme types, diagnostics redaction & 7-language `i18n` |
 | `gt-config` | OS-native `ProjectDirs` paths & atomic TOML configuration |
 | `gt-db` | Async SQLite (`sqlx`) migrations (`0001..0007`), local-first Discovery engine (Forgotten Favorites, Time Capsule, local mixes), Wake-Up Alarms, device AutoEq profiles, resume memory, Release Radar, Recap & scrobble queue |
-| `gt-auth` | `SAPISIDHASH` signer, cookie parser/rotator, chunked OS Keyring store & persistent app-scoped native WebView sign-in |
+| `gt-auth` | `SAPISIDHASH` signer, hardened cookie rotation/eviction, crash-safe two-slot SHA-256 OS Keyring store, multi-account profile merger & persistent app-scoped native WebView sign-in |
 | `gt-innertube` | `WEB_REMIX` InnerTube API client, Spotify/Apple Music/CSV Playlist Importer, Artist Release Radar, Similar Artists & Genre Discovery |
 | `gt-artwork` | Async CDN-upgrading artwork fetcher/resizer with SHA-256 disk cache & vibrant palette extractor |
 | `gt-resolver` | Expiry-aware 6-client stream resolver (`IOS_PRODUCER` → `ANDROID_VR` → `TV_EMBED` → `ANDROID_MUSIC` → `IOS` → `WEB_REMIX` + `yt-dlp` fallback), `visitorData` caching, per-client adaptive cooldowns & live Playback Health probe |

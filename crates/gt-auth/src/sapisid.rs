@@ -114,24 +114,67 @@ pub fn build_innertube_headers(session: &AuthSession) -> Result<HeaderMap, AuthE
     Ok(headers)
 }
 
+/// Short-lived rotating tokens that may be safely evicted if Google sends `Max-Age=0` / `EXPIRED`.
+fn is_rotating_cookie(name: &str) -> bool {
+    matches!(
+        name,
+        "__Secure-1PSIDTS" | "__Secure-3PSIDTS" | "SIDCC" | "__Secure-1PSIDCC" | "__Secure-3PSIDCC"
+    )
+}
+
+fn has_zero_max_age_or_epoch_expiry(set_cookie: &str) -> bool {
+    for attr in set_cookie.split(';').skip(1) {
+        let trimmed = attr.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if let Some(val) = lower.strip_prefix("max-age=")
+            && val.trim().parse::<i64>().is_ok_and(|secs| secs <= 0)
+        {
+            return true;
+        }
+        if let Some(val) = lower.strip_prefix("expires=")
+            && (val.contains("1970") || val.contains("1990"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Applies rotated `Set-Cookie` headers returned by YouTube Music back into `session.cookies`
 /// so short-lived rotating tokens (`__Secure-1PSIDTS`, `__Secure-3PSIDTS`, `SIDCC`, etc.) stay fresh.
-/// Returns `true` if any cookie was added or updated.
+/// Rejects malformed/control-character values, safely evicts expired rotating cookies, and never
+/// blanks long-lived auth cookies (`SAPISID`/`SID`) on spurious expiry headers.
+/// Returns `true` if any cookie was added, updated, or evicted.
 pub fn apply_set_cookie_headers(session: &mut AuthSession, headers: &HeaderMap) -> bool {
     let mut updated = false;
     for raw in headers.get_all(SET_COOKIE) {
         let Ok(s) = raw.to_str() else {
             continue;
         };
+        if s.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+            continue;
+        }
         let first_pair = s.split(';').next().unwrap_or_default().trim();
         let Some((name, value)) = first_pair.split_once('=') else {
             continue;
         };
         let name = name.trim();
         let value = value.trim();
-        if name.is_empty() || value.is_empty() || value.eq_ignore_ascii_case("EXPIRED") {
+        if name.is_empty() {
             continue;
         }
+
+        let is_expired_directive = value.is_empty()
+            || value.eq_ignore_ascii_case("EXPIRED")
+            || has_zero_max_age_or_epoch_expiry(s);
+
+        if is_expired_directive {
+            if is_rotating_cookie(name) && session.cookies.remove(name).is_some() {
+                updated = true;
+            }
+            continue;
+        }
+
         let changed = session.cookies.get(name).map(String::as_str) != Some(value);
         if changed {
             session.cookies.insert(name.to_string(), value.to_string());
@@ -200,6 +243,24 @@ mod tests {
             session.cookies.get("SIDCC").map(String::as_str),
             Some("new_sidcc_123")
         );
+        assert_eq!(
+            session.cookies.get("SAPISID").map(String::as_str),
+            Some("orig_sapisid")
+        );
+
+        // Max-Age=0 on a rotating token evicts it cleanly, while Max-Age=0 on long-lived SAPISID
+        // does not wipe the core session unexpectedly.
+        let mut expire_hdrs = HeaderMap::new();
+        expire_hdrs.append(
+            SET_COOKIE,
+            HeaderValue::from_static("SIDCC=; Max-Age=0; Path=/; Secure"),
+        );
+        expire_hdrs.append(
+            SET_COOKIE,
+            HeaderValue::from_static("SAPISID=; Max-Age=0; Path=/; Secure"),
+        );
+        assert!(apply_set_cookie_headers(&mut session, &expire_hdrs));
+        assert!(!session.cookies.contains_key("SIDCC"));
         assert_eq!(
             session.cookies.get("SAPISID").map(String::as_str),
             Some("orig_sapisid")

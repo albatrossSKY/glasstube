@@ -1925,3 +1925,180 @@ fn milestone21_discovery_engine_hub_settles() {
         }
     }
 }
+
+#[tokio::test]
+async fn milestone23_multi_account_persistence_interrupted_save_and_logout_cleanup() {
+    use std::collections::{BTreeMap, HashMap};
+
+    use gt_auth::{
+        AuthError, ChunkedSessionStore, KeyringKvBackend, SessionStore, merge_discovered_accounts,
+    };
+    use gt_core::{AccountProfile, AuthSession};
+
+    #[derive(Default)]
+    struct TestKv {
+        entries: Mutex<HashMap<String, String>>,
+        fail_on: Mutex<Option<usize>>,
+        writes: Mutex<usize>,
+    }
+
+    impl KeyringKvBackend for TestKv {
+        fn backend_name(&self) -> &'static str {
+            "Milestone23 Test Keyring"
+        }
+        fn get(&self, key: &str) -> Result<Option<String>, AuthError> {
+            Ok(self.entries.lock().get(key).cloned())
+        }
+        fn set(&self, key: &str, value: &str) -> Result<(), AuthError> {
+            let mut w = self.writes.lock();
+            *w += 1;
+            if *self.fail_on.lock() == Some(*w) {
+                return Err(AuthError::Keyring("simulated mid-save crash".into()));
+            }
+            self.entries
+                .lock()
+                .insert(key.to_string(), value.to_string());
+            Ok(())
+        }
+        fn delete(&self, key: &str) -> Result<(), AuthError> {
+            self.entries.lock().remove(key);
+            Ok(())
+        }
+    }
+
+    let store = ChunkedSessionStore::new(TestKv::default());
+    let db = gt_db::Database::open_in_memory().await.unwrap();
+    let temp_profile = std::env::temp_dir().join(format!(
+        "gt_m23_auth_profile_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&temp_profile).unwrap();
+    std::fs::write(temp_profile.join("Cookies"), b"webview_session_bytes").unwrap();
+
+    // 1. Sign in with 2 accounts (Personal + Brand Account), big cookies forcing multi-chunk storage
+    let mut cookies = BTreeMap::new();
+    cookies.insert("SAPISID".into(), "sapisid_m23".into());
+    cookies.insert("__Secure-3PAPISID".into(), "sapisid_m23".into());
+    cookies.insert("__Secure-1PSID".into(), "a".repeat(800));
+    cookies.insert("__Secure-3PSID".into(), "b".repeat(800));
+    cookies.insert("LOGIN_INFO".into(), "c".repeat(700));
+    let mut session = AuthSession::from_cookies(cookies);
+    session.auth_user = "0".into();
+    session.page_id = None;
+    let personal = AccountProfile {
+        name: "Personal Profile".into(),
+        handle: Some("@personal".into()),
+        email: Some("me@example.com".into()),
+        avatar_url: Some("https://yt3.ggpht.com/p.jpg".into()),
+        auth_user: "0".into(),
+        page_id: None,
+        is_brand_account: false,
+        is_selected: true,
+    };
+    let brand = AccountProfile {
+        name: "DJ Brand Channel".into(),
+        handle: Some("@djbrand".into()),
+        email: None,
+        avatar_url: Some("https://yt3.ggpht.com/b.jpg".into()),
+        auth_user: "0".into(),
+        page_id: Some("9988776655".into()),
+        is_brand_account: true,
+        is_selected: false,
+    };
+    session.accounts = vec![personal.clone(), brand.clone()];
+
+    store.save(&session).expect("initial multi-account save");
+    db.save_accounts(&session.accounts).await.unwrap();
+
+    // 2. Switch active account to Brand Account & simulate a partial single-account save to SQLite
+    session.page_id = Some("9988776655".into());
+    let mut brand_only_header = brand.clone();
+    brand_only_header.is_selected = true;
+    let merged = merge_discovered_accounts(
+        &session.accounts,
+        &[brand_only_header.clone()],
+        &session.auth_user,
+        session.page_id.as_deref(),
+    );
+    session.accounts = merged.clone();
+    // Even if SQLite receives just the single active account, upsert preserves the personal profile!
+    db.save_accounts(&[brand_only_header]).await.unwrap();
+    let db_accounts = db.list_accounts().await.unwrap();
+    assert_eq!(
+        db_accounts.len(),
+        2,
+        "SQLite upsert must preserve both accounts"
+    );
+    assert_eq!(db_accounts[0].name, "DJ Brand Channel");
+    assert!(db_accounts[0].is_selected);
+    assert_eq!(db_accounts[1].name, "Personal Profile");
+    assert!(!db_accounts[1].is_selected);
+
+    // 3. Simulate an interrupted keyring save during cookie rotation -> old generation survives!
+    *store.backend().writes.lock() = 0;
+    *store.backend().fail_on.lock() = Some(2);
+    let mut rotated = session.clone();
+    rotated
+        .cookies
+        .insert("__Secure-1PSIDTS".into(), "rotated_token_fail".into());
+    assert!(store.save(&rotated).is_err());
+
+    // Simulate app restart after crash: load from keyring + merge with SQLite!
+    let recovered = store
+        .load()
+        .unwrap()
+        .expect("previous session must survive crash");
+    assert_eq!(recovered.accounts.len(), 2);
+    assert_eq!(recovered.primary_sapisid(), Some("sapisid_m23"));
+
+    // 4. Now commit rotated + Brand Account selection cleanly and simulate restart!
+    *store.backend().fail_on.lock() = None;
+    rotated
+        .cookies
+        .insert("__Secure-1PSIDTS".into(), "rotated_token_ok".into());
+    store.save(&rotated).expect("clean save succeeds");
+    db.save_accounts(&rotated.accounts).await.unwrap();
+
+    let restarted = store.load().unwrap().expect("reload after restart");
+    let db_after_restart = db.list_accounts().await.unwrap();
+    let hydrated = merge_discovered_accounts(
+        &restarted.accounts,
+        &db_after_restart,
+        &restarted.auth_user,
+        restarted.page_id.as_deref(),
+    );
+    assert_eq!(hydrated.len(), 2);
+    assert_eq!(restarted.page_id.as_deref(), Some("9988776655"));
+    assert_eq!(
+        restarted
+            .cookies
+            .get("__Secure-1PSIDTS")
+            .map(String::as_str),
+        Some("rotated_token_ok")
+    );
+    assert_eq!(hydrated[0].name, "DJ Brand Channel");
+    assert!(hydrated[0].is_selected);
+    assert_eq!(
+        hydrated[0].avatar_url.as_deref(),
+        Some("https://yt3.ggpht.com/b.jpg")
+    );
+    assert_eq!(hydrated[1].name, "Personal Profile");
+    assert_eq!(hydrated[1].email.as_deref(), Some("me@example.com"));
+
+    // 5. Simulate Sign Out: scrub keyring, SQLite caches, InnerTubeClient, and WebView auth_profile!
+    let innertube = gt_innertube::InnerTubeClient::new(reqwest::Client::new(), Some(restarted));
+    assert!(innertube.is_authenticated());
+    innertube.set_session(None);
+    store.clear().expect("clear keyring");
+    db.clear_user_caches().await.expect("clear user caches");
+    std::fs::remove_dir_all(&temp_profile).expect("remove auth_profile");
+
+    assert!(!innertube.is_authenticated());
+    assert_eq!(store.backend().entries.lock().len(), 0);
+    assert!(store.load().unwrap().is_none());
+    assert!(db.list_accounts().await.unwrap().is_empty());
+    assert!(!temp_profile.exists());
+}
