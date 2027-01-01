@@ -3,6 +3,7 @@ mod backdrop;
 mod command_palette;
 mod context_menu;
 mod detail;
+mod discovery_engine;
 mod discovery_views;
 mod immersive;
 mod library_views;
@@ -10,6 +11,7 @@ mod local_views;
 mod media;
 mod onboarding;
 mod player_bar;
+mod playlist_intelligence;
 mod queue_drawer;
 mod recap;
 mod settings_view;
@@ -25,10 +27,11 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use gt_config::AppConfig;
 use gt_core::{
     AccentPreset, ActiveAlarmState, AppCommand, AppEvent, AudioTelemetry, AuthStatus, CastState,
-    DetailPage, DislikeStats, DynamicPalette, FeedPage, GlassThemePreset, GpuQualityMode,
-    ImportPreviewState, IntegrationStatus, JamRoomState, LibraryTab, LikeRating, LocalTrack,
-    LyricsDocument, MediaItem, MediaMode, NavSection, OfflineCacheEntry, OfflineCacheStats,
-    PlaybackHealthReport, PlaybackSnapshot, PlaybackStatus, PlaylistPrivacy, QueueState,
+    DetailPage, DiscoveryHubData, DislikeStats, DynamicPalette, FeedPage, GenreExplorationResult,
+    GlassThemePreset, GpuQualityMode, ImportPreviewState, IntegrationStatus, JamRoomState,
+    LibraryTab, LikeRating, LocalTrack, LyricsDocument, MediaItem, MediaMode, NavSection,
+    OfflineCacheEntry, OfflineCacheStats, PlaybackHealthReport, PlaybackSnapshot, PlaybackStatus,
+    PlaylistIntelligenceConfig, PlaylistIntelligencePreview, PlaylistPrivacy, QueueState,
     RecapPeriod, RecapReport, RemoteServerStatus, SearchFilter, SearchPage, Shelf, SmartPlaylist,
     SoundLabState, SponsorSegment, ThemeMode, TrackAnalysis, TrackChapter, TrackComment,
     UpdateInfo, VideoVariant, VisualizerMode, WakeAlarm,
@@ -44,6 +47,7 @@ use crate::artwork::ArtworkRegistry;
 use crate::backdrop::{apply_glass_studio_materials, paint_backdrop, rgb};
 use crate::context_menu::ContextMenuState;
 use crate::detail::PlaylistSort;
+pub use crate::discovery_engine::DiscoveryTab;
 use crate::immersive::ImmersiveTab;
 pub use crate::local_views::LibrarySection;
 use crate::sound_lab::EqSubTab;
@@ -224,6 +228,19 @@ pub struct GlassTubeApp {
     pub cast_state: CastState,
     pub show_cast_popover: bool,
 
+    // Milestone 20: Advanced Playlist Intelligence
+    pub pi_config: PlaylistIntelligenceConfig,
+    pub pi_preview: Option<PlaylistIntelligencePreview>,
+    pub pi_loading: bool,
+
+    // Milestone 21: Local-First Music Discovery Engine
+    pub discovery_tab: DiscoveryTab,
+    pub discovery_hub: DiscoveryHubData,
+    pub discovery_loading: bool,
+    pub active_discovery_genre: String,
+    pub genre_exploration: Option<GenreExplorationResult>,
+    pub genre_loading: bool,
+
     detail_stack: Vec<DetailPage>,
     nav_back: Vec<NavSnapshot>,
     nav_forward: Vec<NavSnapshot>,
@@ -386,6 +403,15 @@ impl GlassTubeApp {
             show_alarm_editor: false,
             cast_state: CastState::default(),
             show_cast_popover: false,
+            pi_config: PlaylistIntelligenceConfig::default(),
+            pi_preview: None,
+            pi_loading: false,
+            discovery_tab: DiscoveryTab::Overview,
+            discovery_hub: DiscoveryHubData::default(),
+            discovery_loading: false,
+            active_discovery_genre: String::new(),
+            genre_exploration: None,
+            genre_loading: false,
             detail_stack: Vec::new(),
             nav_back: Vec::new(),
             nav_forward: Vec::new(),
@@ -585,6 +611,12 @@ impl GlassTubeApp {
                 }
             }
             NavSection::Explore => {
+                if self.loaded_pages.insert("discovery_hub".into()) {
+                    self.discovery_loading = true;
+                    self.send_command(AppCommand::LoadDiscoveryHub {
+                        force_refresh: false,
+                    });
+                }
                 if self.loaded_pages.insert("explore".into()) {
                     self.explore_loading = true;
                     self.send_command(AppCommand::LoadExplore { continuation: None });
@@ -614,8 +646,20 @@ impl GlassTubeApp {
             NavSection::Recap => {
                 self.send_command(AppCommand::LoadRecap(self.recap_period));
             }
-            NavSection::SoundLab | NavSection::Visualizer | NavSection::Settings => {}
+            NavSection::SoundLab => {
+                if !self.queue.items.is_empty() {
+                    self.request_playlist_intelligence_preview();
+                }
+            }
+            NavSection::Visualizer | NavSection::Settings => {}
         }
+    }
+
+    pub fn request_playlist_intelligence_preview(&mut self) {
+        self.pi_loading = true;
+        self.send_command(AppCommand::PreviewPlaylistIntelligence(
+            self.pi_config.clone(),
+        ));
     }
 
     pub fn execute_search(&mut self, query: String, filter: SearchFilter) {
@@ -1189,7 +1233,15 @@ impl GlassTubeApp {
                             self.refresh_active_palette();
                         }
                     }
+                    let queue_changed = self.queue.items.len() != queue.items.len()
+                        || self.queue.current_index != queue.current_index;
                     self.queue = queue;
+                    if queue_changed {
+                        self.pi_preview = None;
+                        if self.active_nav == NavSection::SoundLab && !self.queue.items.is_empty() {
+                            self.request_playlist_intelligence_preview();
+                        }
+                    }
                     ctx.request_relayout();
                 }
                 AppEvent::OutputDevicesLoaded { devices, active } => {
@@ -1370,6 +1422,24 @@ impl GlassTubeApp {
                 }
                 AppEvent::CastStateUpdated(state) => {
                     self.cast_state = state;
+                    ctx.request_relayout();
+                }
+                AppEvent::PlaylistIntelligencePreviewReady(preview) => {
+                    self.pi_loading = false;
+                    self.pi_preview = Some(preview);
+                    ctx.request_relayout();
+                }
+                AppEvent::DiscoveryHubLoaded(hub) => {
+                    if hub.online_enriched || hub.last_updated_label != "Loading…" {
+                        self.discovery_loading = false;
+                    }
+                    self.discovery_hub = *hub;
+                    ctx.request_relayout();
+                }
+                AppEvent::GenreExplorationLoaded(result) => {
+                    self.genre_loading = false;
+                    self.active_discovery_genre = result.genre.clone();
+                    self.genre_exploration = Some(result);
                     ctx.request_relayout();
                 }
             }

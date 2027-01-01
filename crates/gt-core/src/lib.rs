@@ -1,6 +1,7 @@
 pub mod auth;
 pub mod catalog;
 pub mod diagnostics;
+pub mod discovery;
 pub mod dsp;
 pub mod ecosystem;
 pub mod events;
@@ -9,6 +10,7 @@ pub mod local;
 pub mod media_extras;
 pub mod music;
 pub mod nav;
+pub mod playlist_intelligence;
 pub mod queue;
 pub mod theme;
 
@@ -20,6 +22,10 @@ pub use catalog::{
 };
 pub use diagnostics::{
     classify_playback_error, format_anonymized_diagnostics, redact_sensitive_text,
+};
+pub use discovery::{
+    DISCOVERY_GENRES, DiscoveryHubData, DiscoveryPlaylist, DiscoveryTrack, GenreExplorationResult,
+    LocalDiscoveryProfile, SimilarArtistPick,
 };
 pub use dsp::{
     AutoMixMode, BitPerfectStatus, EqPreset, FilterKind, GRAPHIC_10_FREQS_HZ, ParametricBand,
@@ -45,6 +51,10 @@ pub use music::{
     AlbumRef, ArtistRef, AudioQuality, PlaybackStatus, PlaylistSummary, SignalPathInfo, Track,
 };
 pub use nav::NavSection;
+pub use playlist_intelligence::{
+    EnergyCurvePreset, IntelligenceTrackNode, KeyCompatibility, MoodCategory,
+    PlaylistIntelligenceConfig, PlaylistIntelligencePreview, TrackTransitionPlan,
+};
 pub use queue::{
     AudioCodec, PlaybackSnapshot, QueueItem, QueueState, RadioChip, RepeatMode, ResolvedStream,
     WatchPlaylist,

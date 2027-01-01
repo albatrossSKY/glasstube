@@ -80,65 +80,7 @@ pub(crate) fn show_home_page(app: &mut GlassTubeApp, ui: &mut Ui) {
 
 pub(crate) fn show_explore_page(app: &mut GlassTubeApp, ui: &mut Ui) {
     app.ensure_page_loaded(NavSection::Explore);
-
-    ui.horizontal(|ui| {
-        ui.heading("Explore");
-        ui.spacer();
-        if ui.button("Refresh Radar").clicked() {
-            app.release_radar_loading = true;
-            app.send_command(AppCommand::LoadReleaseRadar {
-                force_refresh: true,
-            });
-        }
-        if ui.button("Refresh").clicked() {
-            app.explore_loading = true;
-            app.send_command(AppCommand::LoadExplore { continuation: None });
-        }
-    });
-    ui.secondary("New releases, Release Radar, charts, moods & genres, and podcasts.");
-    ui.space(12.0);
-
-    if let Some(radar) = app.release_radar_shelf.clone() {
-        show_shelf(app, ui, &radar, 31);
-    } else if app.release_radar_loading {
-        ui.card(|ui| {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.space(8.0);
-                ui.caption("Checking Release Radar for new drops from your artists…");
-            });
-        });
-        ui.space(10.0);
-    }
-
-    if app.explore_loading && app.explore_feed.shelves.is_empty() {
-        ui.card(|ui| {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.space(8.0);
-                ui.label("Loading Explore charts and new releases…");
-            });
-        });
-        return;
-    }
-
-    let shelves = app.explore_feed.shelves.clone();
-    for (idx, shelf) in shelves.iter().enumerate() {
-        show_shelf(app, ui, shelf, idx);
-    }
-
-    if let Some(cont) = app.explore_feed.continuation.clone() {
-        ui.horizontal_centered(|ui| {
-            if app.explore_loading {
-                ui.spinner();
-            } else if ui.button("Load More").clicked() {
-                app.explore_loading = true;
-                app.send_command(AppCommand::LoadExplore {
-                    continuation: Some(cont),
-                });
-            }
-        });
-    }
+    crate::discovery_engine::show_discovery_engine_page(app, ui);
 }
 
 pub(crate) fn show_search_page(app: &mut GlassTubeApp, ui: &mut Ui) {

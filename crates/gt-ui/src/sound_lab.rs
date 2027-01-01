@@ -5,6 +5,7 @@ use gt_dsp::{DspChain, STUDIO_GRAPHIC_PRESETS, search_auto_eq};
 use rust_glass::prelude::*;
 
 use crate::GlassTubeApp;
+use crate::playlist_intelligence::show_playlist_intelligence_card;
 
 /// Automatically disables Bit-Perfect Mode when the user explicitly engages Equalizer,
 /// Live Effects, or Smooth Crossfade so DSP changes are heard immediately instead of
@@ -65,6 +66,10 @@ pub fn show_sound_lab_page(app: &mut GlassTubeApp, ui: &mut Ui) {
 
     // 4. AutoMix DJ Engine & Track BPM / Camelot Key
     show_automix_card(app, ui);
+    ui.space(14.0);
+
+    // 4b. Advanced Playlist Intelligence Studio (Energy Curves, Harmonic Flow & Visual Preview)
+    show_playlist_intelligence_card(app, ui);
     ui.space(14.0);
 
     // 5. Per-Track Overrides (SQLite persisted per video ID)

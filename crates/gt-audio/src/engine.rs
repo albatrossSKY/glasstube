@@ -34,6 +34,9 @@ pub enum EngineCommand {
     },
     /// Pre-probes and buffers the next track so transition at EOF is gapless or AutoMixed.
     PreloadNext(ResolvedStream),
+    /// Overrides AutoMix mode & window duration (seconds) for the upcoming track transition
+    /// (used by Advanced Playlist Intelligence automatic transitions).
+    SetNextTransition(Option<(AutoMixMode, u8)>),
     Pause,
     Resume,
     SeekMs(u64),
@@ -377,6 +380,7 @@ fn run_audio_thread(
     let mut silence_skipper = SilenceSkipper::new(48_000);
     let mut dsp_scratch: Vec<f32> = Vec::with_capacity(8192);
     let mut automix_blender: Option<AutoMixBlender> = None;
+    let mut next_transition_override: Option<(AutoMixMode, u8)> = None;
     let mut automix_incoming_buf: Vec<f32> = Vec::with_capacity(8192);
     let mut automix_incoming_cursor: usize = 0;
 
@@ -556,6 +560,7 @@ fn run_audio_thread(
                     stream,
                     override_data,
                 } => {
+                    next_transition_override = None;
                     if let Some(prev) = active.take() {
                         prev.cancelled.store(true, Ordering::Relaxed);
                     }
@@ -685,6 +690,10 @@ fn run_audio_thread(
                     }
                 }
 
+                EngineCommand::SetNextTransition(ov) => {
+                    next_transition_override = ov.map(|(m, s)| (m, s.clamp(4, 30)));
+                }
+
                 EngineCommand::PreloadNext(stream) => {
                     let out_sr = output.as_ref().map(|o| o.sample_rate_hz).unwrap_or(48_000);
                     let intact = output.as_ref().is_some_and(|o| o.bit_perfect_status.intact);
@@ -737,6 +746,7 @@ fn run_audio_thread(
                     }
                     preloaded = None;
                     automix_blender = None;
+                    next_transition_override = None;
                     ab_loop = (None, None);
                     pending_samples.clear();
                     pending_cursor = 0;
@@ -839,6 +849,7 @@ fn run_audio_thread(
             ab_loop = (None, None);
             let swapped_to =
                 swap_to_preloaded(&mut active, &mut preloaded, &mut automix_blender, &controls);
+            next_transition_override = None;
             let _ = event_tx.send(EngineEvent::TrackFinished {
                 video_id: finished_vid,
                 played_ms,
@@ -854,7 +865,9 @@ fn run_audio_thread(
             continue;
         }
 
-        let preload_window_ms = (sound_lab.automix_seconds as u64 * 1000).max(12_000) + 6_000;
+        let (eff_automix_mode, eff_automix_secs) =
+            next_transition_override.unwrap_or((sound_lab.automix_mode, sound_lab.automix_seconds));
+        let preload_window_ms = (eff_automix_secs as u64 * 1000).max(12_000) + 6_000;
         if !track.approaching_notified
             && effective_end_ms > preload_window_ms + 2_000
             && effective_end_ms.saturating_sub(track.position_ms) <= preload_window_ms
@@ -895,17 +908,17 @@ fn run_audio_thread(
                     }
                 }
 
-                // AutoMix DJ Transition blending during the final `automix_seconds` when preloaded!
-                let automix_window_ms = sound_lab.automix_seconds as u64 * 1000;
+                // AutoMix DJ Transition blending during the final transition window when preloaded!
+                let automix_window_ms = eff_automix_secs as u64 * 1000;
                 let in_automix = !out.bit_perfect_status.intact
-                    && sound_lab.automix_mode != AutoMixMode::Off
+                    && eff_automix_mode != AutoMixMode::Off
                     && preloaded.is_some()
                     && effective_end_ms > automix_window_ms
                     && effective_end_ms.saturating_sub(track.position_ms) <= automix_window_ms;
 
                 if in_automix && let Some(next_track) = preloaded.as_mut() {
                     let blender = automix_blender.get_or_insert_with(|| {
-                        AutoMixBlender::new(sound_lab.automix_mode, out.sample_rate_hz)
+                        AutoMixBlender::new(eff_automix_mode, out.sample_rate_hz)
                     });
                     let rem_ms = effective_end_ms.saturating_sub(track.position_ms);
                     let progress =
@@ -983,6 +996,7 @@ fn run_audio_thread(
                 ab_loop = (None, None);
                 let swapped_to =
                     swap_to_preloaded(&mut active, &mut preloaded, &mut automix_blender, &controls);
+                next_transition_override = None;
                 let _ = event_tx.send(EngineEvent::TrackFinished {
                     video_id: finished_vid,
                     played_ms,

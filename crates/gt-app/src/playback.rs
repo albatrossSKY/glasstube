@@ -1,16 +1,19 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use gt_audio::{AudioEngine, EngineCommand, EngineEvent};
 use gt_core::{
-    AppEvent, AudioQuality, AudioTelemetry, AuthSession, LyricsDocument, MediaItem, MediaMode,
-    PlaybackSnapshot, PlaybackStatus, QueueItem, QueueState, RepeatMode, SoundLabState,
-    SponsorSegment, TrackOverride, VideoFramePayload, VideoVariant,
+    AppEvent, AudioQuality, AudioTelemetry, AuthSession, AutoMixMode, LyricsDocument, MediaItem,
+    MediaMode, PlaybackSnapshot, PlaybackStatus, PlaylistIntelligenceConfig,
+    PlaylistIntelligencePreview, QueueItem, QueueState, RepeatMode, SoundLabState, SponsorSegment,
+    TrackOverride, VideoFramePayload, VideoVariant,
 };
 use gt_db::Database;
-use gt_dsp::{parse_apo_profile, sort_harmonic_indices};
+use gt_dsp::{
+    IntelligenceTrackInput, parse_apo_profile, plan_playlist_intelligence, sort_harmonic_indices,
+};
 use gt_innertube::InnerTubeClient;
 use gt_local::{
     OfflineCacheManager, cache_entry_to_resolved_stream, find_local_lossless_match,
@@ -48,6 +51,10 @@ pub enum EnrichmentUpdate {
         ordered_queue_ids: Vec<u64>,
         analyzed_count: usize,
     },
+    PlaylistIntelligenceReady {
+        preview: PlaylistIntelligencePreview,
+        apply: bool,
+    },
     LyricsLoaded(LyricsDocument),
 }
 
@@ -67,6 +74,9 @@ pub struct PlaybackController {
     pub predictive_precache: bool,
     pub auto_switch_device_eq: bool,
     pub sound_lab: SoundLabState,
+    /// Per-pair automatic transition plan `(from_queue_id, to_queue_id) -> (AutoMixMode, seconds)`
+    /// populated by Advanced Playlist Intelligence.
+    planned_transitions: HashMap<(u64, u64), (AutoMixMode, u8)>,
     last_resume_save: Instant,
     media_mode: MediaMode,
     preferred_video_height: Option<u32>,
@@ -154,6 +164,7 @@ impl PlaybackController {
             predictive_precache,
             auto_switch_device_eq: true,
             sound_lab: initial_sound_lab,
+            planned_transitions: HashMap::new(),
             last_resume_save: Instant::now(),
             media_mode: MediaMode::Audio,
             preferred_video_height: Some(720),
@@ -678,6 +689,88 @@ impl PlaybackController {
         });
     }
 
+    /// Computes a full Advanced Playlist Intelligence preview (energy curve, BPM & Camelot key
+    /// compatibility, mood transitions, artist diversity, duplicate avoidance, and automatic
+    /// per-track transitions), optionally applying the plan directly to the live queue.
+    pub fn run_playlist_intelligence(&self, config: PlaylistIntelligenceConfig, apply: bool) {
+        if self.queue.items.is_empty() {
+            self.emit(AppEvent::PlaylistIntelligencePreviewReady(
+                PlaylistIntelligencePreview {
+                    config,
+                    ..Default::default()
+                },
+            ));
+            if apply {
+                self.emit(AppEvent::Toast {
+                    message: "Add tracks to the queue to run Playlist Intelligence.".into(),
+                    is_error: false,
+                });
+            }
+            return;
+        }
+
+        let has_active = self
+            .queue
+            .current_index
+            .is_some_and(|i| i < self.queue.items.len());
+        let cur_idx = self.queue.current_index.unwrap_or(0);
+
+        let anchor_item = if has_active {
+            self.queue.items.get(cur_idx).cloned()
+        } else {
+            None
+        };
+        let upcoming_items: Vec<QueueItem> = if has_active {
+            self.queue.items[cur_idx + 1..].to_vec()
+        } else {
+            self.queue.items.clone()
+        };
+
+        let db = self.db.clone();
+        let enrich_tx = self.enrich_tx.clone();
+        tokio::spawn(async move {
+            let mut ids: Vec<String> = upcoming_items
+                .iter()
+                .filter_map(|q| q.item.video_id.clone())
+                .collect();
+            if let Some(av) = anchor_item.as_ref().and_then(|q| q.item.video_id.clone()) {
+                ids.push(av);
+            }
+            let analyses = match db {
+                Some(db) => db.load_track_analyses(&ids).await.unwrap_or_default(),
+                None => HashMap::new(),
+            };
+
+            let to_input = |q: &QueueItem| -> IntelligenceTrackInput {
+                let dur = q
+                    .item
+                    .duration_text
+                    .as_deref()
+                    .and_then(parse_duration_secs);
+                let analysis = q
+                    .item
+                    .video_id
+                    .as_deref()
+                    .and_then(|v| analyses.get(v).cloned());
+                IntelligenceTrackInput {
+                    queue_id: q.queue_id,
+                    video_id: q.item.video_id.clone(),
+                    title: q.item.title.clone(),
+                    artist: q.item.subtitle.clone(),
+                    duration_secs: dur,
+                    analysis,
+                }
+            };
+
+            let anchor_in = anchor_item.as_ref().map(to_input);
+            let upcoming_in: Vec<IntelligenceTrackInput> =
+                upcoming_items.iter().map(to_input).collect();
+
+            let preview = plan_playlist_intelligence(anchor_in.as_ref(), &upcoming_in, config);
+            let _ = enrich_tx.send(EnrichmentUpdate::PlaylistIntelligenceReady { preview, apply });
+        });
+    }
+
     pub fn import_apo_profile(&mut self, name: &str, text: &str) {
         match parse_apo_profile(name, text) {
             Ok(preset) => {
@@ -919,6 +1012,83 @@ impl PlaybackController {
                         is_error: false,
                     });
                 }
+            }
+            EnrichmentUpdate::PlaylistIntelligenceReady { preview, apply } => {
+                if apply {
+                    let cur_idx = self.queue.current_index.unwrap_or(0);
+                    let has_anchor = preview.anchor_queue_id.is_some();
+                    let anchor_matches = !has_anchor
+                        || self.queue.items.get(cur_idx).map(|q| q.queue_id)
+                            == preview.anchor_queue_id;
+
+                    if anchor_matches && !self.queue.items.is_empty() {
+                        let start_idx = if has_anchor { cur_idx + 1 } else { 0 };
+                        let mut tail: Vec<QueueItem> = if start_idx <= self.queue.items.len() {
+                            self.queue.items.drain(start_idx..).collect()
+                        } else {
+                            Vec::new()
+                        };
+
+                        let dup_set: HashSet<u64> = preview
+                            .removed_duplicate_queue_ids
+                            .iter()
+                            .copied()
+                            .collect();
+                        tail.retain(|q| !dup_set.contains(&q.queue_id));
+
+                        let mut reordered = Vec::with_capacity(tail.len());
+                        for qid in &preview.ordered_upcoming_queue_ids {
+                            if let Some(pos) = tail.iter().position(|q| q.queue_id == *qid) {
+                                reordered.push(tail.remove(pos));
+                            }
+                        }
+                        reordered.extend(tail);
+                        self.queue.items.extend(reordered);
+
+                        // Store automatic per-track transition plans so `preload_next_track` applies them!
+                        self.planned_transitions.clear();
+                        if preview.config.auto_transitions {
+                            for tr in &preview.transitions {
+                                self.planned_transitions.insert(
+                                    (tr.from_queue_id, tr.to_queue_id),
+                                    (tr.recommended_mode, tr.recommended_secs),
+                                );
+                            }
+                            if self.sound_lab.bit_perfect {
+                                self.sound_lab.bit_perfect = false;
+                                let updated = self.sound_lab.clone();
+                                self.update_sound_lab(updated.clone());
+                                self.emit(AppEvent::SoundLabUpdated(updated));
+                            }
+                        }
+
+                        self.emit_queue();
+                        let dup_note = if preview.removed_duplicate_queue_ids.is_empty() {
+                            String::new()
+                        } else {
+                            format!(
+                                " · {} duplicate(s) removed",
+                                preview.removed_duplicate_queue_ids.len()
+                            )
+                        };
+                        let auto_note = if preview.config.auto_transitions {
+                            " · auto transitions active"
+                        } else {
+                            ""
+                        };
+                        self.emit(AppEvent::Toast {
+                            message: format!(
+                                "Applied {} curve (Flow {}%{}{}).",
+                                preview.config.curve.label(),
+                                preview.overall_flow_score,
+                                dup_note,
+                                auto_note,
+                            ),
+                            is_error: false,
+                        });
+                    }
+                }
+                self.emit(AppEvent::PlaylistIntelligencePreviewReady(preview));
             }
         }
     }
@@ -1730,12 +1900,21 @@ impl PlaybackController {
         let Some(next_idx) = self.queue.next_index() else {
             return;
         };
-        let Some(next_item) = self.queue.items.get(next_idx).map(|q| q.item.clone()) else {
+        let Some(next_q) = self.queue.items.get(next_idx) else {
             return;
         };
+        let next_item = next_q.item.clone();
+        let next_qid = next_q.queue_id;
         let Some(next_vid) = next_item.video_id.clone() else {
             return;
         };
+
+        // Apply planned per-track automatic transition (DJ Bass Swap / adaptive Crossfade) if configured!
+        let cur_qid = self.queue.current_item().map(|q| q.queue_id);
+        let planned_transition =
+            cur_qid.and_then(|cid| self.planned_transitions.get(&(cid, next_qid)).copied());
+        self.engine
+            .send(EngineCommand::SetNextTransition(planned_transition));
 
         let resolver = Arc::clone(&self.resolver);
         let cache = Arc::clone(&self.offline_cache);
@@ -1811,6 +1990,20 @@ impl PlaybackController {
         Box::new(move |cmd| {
             let _ = tx.send(cmd);
         })
+    }
+}
+
+/// Parses `"3:45"` or `"1:02:15"` duration labels into total seconds.
+fn parse_duration_secs(text: &str) -> Option<u64> {
+    let parts: Vec<u64> = text
+        .trim()
+        .split(':')
+        .filter_map(|p| p.trim().parse::<u64>().ok())
+        .collect();
+    match parts.as_slice() {
+        [m, s] => Some(m * 60 + s),
+        [h, m, s] => Some(h * 3600 + m * 60 + s),
+        _ => None,
     }
 }
 

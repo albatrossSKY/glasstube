@@ -1,4 +1,5 @@
 pub mod client;
+pub mod discovery;
 pub mod importer;
 pub mod next;
 pub mod parser;
@@ -7,6 +8,7 @@ pub mod radar;
 use thiserror::Error;
 
 pub use client::InnerTubeClient;
+pub use discovery::{build_discovery_hub, explore_genre_catalog};
 pub use importer::resolve_playlist_import;
 pub use radar::build_release_radar;
 

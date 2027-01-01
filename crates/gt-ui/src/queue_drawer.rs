@@ -46,9 +46,15 @@ pub fn show_queue_drawer(app: &mut GlassTubeApp, ctx: &mut Context, drawer_rect:
                 }
 
                 let dj_r = ui.add(Button::new("Auto-DJ").icon(Icon::Flash).small().clear());
-                show_full_text_tooltip(ui, &dj_r, "Harmonic Camelot Key & BPM Auto-DJ Queue Sort");
+                show_full_text_tooltip(
+                    ui,
+                    &dj_r,
+                    "Open Advanced Playlist Intelligence Studio (Energy Curves, BPM/Key Flow & Visual Preview)",
+                );
                 if dj_r.clicked() {
-                    app.send_command(AppCommand::AutoDjSortQueue);
+                    app.show_queue = false;
+                    app.navigate_to(gt_core::NavSection::SoundLab);
+                    app.request_playlist_intelligence_preview();
                 }
             });
 

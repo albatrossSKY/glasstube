@@ -1684,3 +1684,244 @@ async fn live_offline_download_probe() {
     }
     let _ = tokio::fs::remove_dir_all(&temp_dir).await;
 }
+
+#[test]
+fn milestone20_playlist_intelligence_studio_settles() {
+    use gt_core::{MediaItem, MediaKind};
+    let (cmd_tx, _cmd_rx) = mpsc::channel();
+    let (event_tx, event_rx) = mpsc::channel();
+    let waker = Arc::new(Mutex::new(None));
+    let mut app = GlassTubeApp::new(
+        AppConfig::default(),
+        None,
+        AuthStatus::GuestPreview,
+        cmd_tx,
+        event_rx,
+        waker,
+    );
+    app.active_nav = NavSection::SoundLab;
+
+    let queue_items = vec![
+        gt_core::QueueItem {
+            queue_id: 1,
+            item: MediaItem {
+                kind: MediaKind::Song,
+                title: "Opener (Ambient)".into(),
+                subtitle: "Artist One".into(),
+                video_id: Some("vid_pi_1".into()),
+                ..Default::default()
+            },
+        },
+        gt_core::QueueItem {
+            queue_id: 2,
+            item: MediaItem {
+                kind: MediaKind::Song,
+                title: "Peak Anthem".into(),
+                subtitle: "Artist Two".into(),
+                video_id: Some("vid_pi_2".into()),
+                ..Default::default()
+            },
+        },
+        gt_core::QueueItem {
+            queue_id: 3,
+            item: MediaItem {
+                kind: MediaKind::Song,
+                title: "Peak Anthem (Official Audio)".into(),
+                subtitle: "Artist Two".into(),
+                video_id: Some("vid_pi_dup".into()),
+                ..Default::default()
+            },
+        },
+        gt_core::QueueItem {
+            queue_id: 4,
+            item: MediaItem {
+                kind: MediaKind::Song,
+                title: "Smooth Cooldown".into(),
+                subtitle: "Artist Three".into(),
+                video_id: Some("vid_pi_4".into()),
+                ..Default::default()
+            },
+        },
+    ];
+
+    let inputs: Vec<gt_dsp::IntelligenceTrackInput> = queue_items
+        .iter()
+        .enumerate()
+        .map(|(i, q)| gt_dsp::IntelligenceTrackInput {
+            queue_id: q.queue_id,
+            video_id: q.item.video_id.clone(),
+            title: q.item.title.clone(),
+            artist: q.item.subtitle.clone(),
+            duration_secs: Some(210),
+            analysis: Some(gt_core::TrackAnalysis {
+                bpm: Some(102.0 + (i as f32) * 8.0),
+                camelot_key: Some(format!("{}A", 8 + (i % 3))),
+                musical_key: Some("A Min".into()),
+                energy: 0.25 + (i as f32) * 0.2,
+            }),
+        })
+        .collect();
+    let preview = gt_dsp::plan_playlist_intelligence(
+        Some(&inputs[0]),
+        &inputs[1..],
+        gt_core::PlaylistIntelligenceConfig::default(),
+    );
+    assert_eq!(preview.removed_duplicate_queue_ids, vec![3]);
+    assert_eq!(preview.tracks.len(), 3);
+
+    event_tx
+        .send(AppEvent::QueueUpdated(gt_core::QueueState {
+            items: queue_items,
+            current_index: Some(0),
+            ..Default::default()
+        }))
+        .unwrap();
+    event_tx
+        .send(AppEvent::PlaylistIntelligencePreviewReady(preview))
+        .unwrap();
+
+    for (w, h) in [(1440.0, 900.0), (860.0, 560.0)] {
+        let mut ctx = Context::new();
+        app.setup(&mut ctx);
+        let frame = FrameInfo::default();
+        let mut t = 0.0_f64;
+        for _ in 0..8 {
+            t += 0.016;
+            ctx.begin_frame(vec2(w, h), 1.0, t, &[]);
+            app.update(&mut ctx, &frame);
+            ctx.end_frame();
+        }
+        assert!(
+            !ctx.wants_relayout(),
+            "Sound Lab Playlist Intelligence Studio failed to settle at {w}x{h}"
+        );
+    }
+}
+
+#[test]
+fn milestone21_discovery_engine_hub_settles() {
+    use gt_core::{MediaItem, MediaKind};
+    let (cmd_tx, _cmd_rx) = mpsc::channel();
+    let (event_tx, event_rx) = mpsc::channel();
+    let waker = Arc::new(Mutex::new(None));
+    let mut app = GlassTubeApp::new(
+        AppConfig::default(),
+        None,
+        AuthStatus::GuestPreview,
+        cmd_tx,
+        event_rx,
+        waker,
+    );
+    app.active_nav = NavSection::Explore;
+
+    let sample_song = MediaItem {
+        kind: MediaKind::Song,
+        title: "Midnight City".into(),
+        subtitle: "M83".into(),
+        video_id: Some("vid_disc_1".into()),
+        ..Default::default()
+    };
+    let sample_album = MediaItem {
+        kind: MediaKind::Album,
+        title: "Fantasy".into(),
+        subtitle: "M83 • Album • 2026".into(),
+        browse_id: Some("MPREb_fantasy".into()),
+        ..Default::default()
+    };
+    let sample_artist = MediaItem {
+        kind: MediaKind::Artist,
+        title: "The Midnight".into(),
+        subtitle: "Artist".into(),
+        browse_id: Some("UC_the_midnight".into()),
+        ..Default::default()
+    };
+
+    let hub = gt_core::DiscoveryHubData {
+        local_profile: gt_core::LocalDiscoveryProfile {
+            total_history_plays: 142,
+            unique_artists_count: 28,
+            unique_tracks_count: 64,
+            local_library_count: 12,
+            favorite_artists: vec!["M83".into(), "Daft Punk".into()],
+            seed_tracks: vec![],
+            forgotten_favorites: vec![gt_core::DiscoveryTrack {
+                item: sample_song.clone(),
+                reason: "Last played 3 months ago · 14 plays".into(),
+                play_count: 14,
+                days_since_played: Some(92),
+                is_local_first: true,
+            }],
+            unheard_in_years: vec![gt_core::DiscoveryTrack {
+                item: sample_song.clone(),
+                reason: "Haven't heard in 2 years".into(),
+                play_count: 3,
+                days_since_played: Some(740),
+                is_local_first: true,
+            }],
+            local_playlists: vec![gt_core::DiscoveryPlaylist {
+                id: "local_ff".into(),
+                title: "Forgotten Favorites".into(),
+                subtitle: "12 beloved tracks waiting for a comeback".into(),
+                badge: "Local SQLite".into(),
+                is_local_first: true,
+                tracks: vec![sample_song.clone()],
+            }],
+        },
+        similar_artists: vec![gt_core::SimilarArtistPick {
+            artist: sample_artist,
+            based_on_artist: "M83".into(),
+            similarity_note: "Similar to M83".into(),
+        }],
+        recent_albums: vec![sample_album.clone()],
+        history_recommendations: vec![gt_core::DiscoveryTrack {
+            item: sample_song.clone(),
+            reason: "Because you listen to Midnight City".into(),
+            play_count: 0,
+            days_since_played: None,
+            is_local_first: false,
+        }],
+        discovery_playlists: vec![gt_core::DiscoveryPlaylist {
+            id: "local_ff".into(),
+            title: "Forgotten Favorites".into(),
+            subtitle: "12 beloved tracks waiting for a comeback".into(),
+            badge: "Local SQLite".into(),
+            is_local_first: true,
+            tracks: vec![sample_song.clone()],
+        }],
+        online_enriched: true,
+        last_updated_label: "13:30".into(),
+    };
+
+    event_tx
+        .send(AppEvent::DiscoveryHubLoaded(Box::new(hub)))
+        .unwrap();
+    event_tx
+        .send(AppEvent::GenreExplorationLoaded(
+            gt_core::GenreExplorationResult {
+                genre: "Synthwave".into(),
+                albums: vec![sample_album],
+                tracks: vec![sample_song],
+            },
+        ))
+        .unwrap();
+
+    for tab in gt_ui::DiscoveryTab::ALL {
+        app.discovery_tab = tab;
+        for (w, h) in [(1440.0, 900.0), (860.0, 560.0)] {
+            let mut ctx = Context::new();
+            app.setup(&mut ctx);
+            let frame = FrameInfo::default();
+            let mut t = 0.0_f64;
+            for _ in 0..8 {
+                t += 0.016;
+                ctx.begin_frame(vec2(w, h), 1.0, t, &[]);
+                app.update(&mut ctx, &frame);
+                ctx.end_frame();
+            }
+            assert!(
+                !ctx.wants_relayout(),
+                "Discovery Engine tab {tab:?} failed to settle at {w}x{h}"
+            );
+        }
+    }
+}

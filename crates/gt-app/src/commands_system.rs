@@ -1213,6 +1213,108 @@ impl BackendState {
                     );
                 });
             }
+
+            // --- Milestone 20: Advanced Playlist Intelligence ---
+            AppCommand::PreviewPlaylistIntelligence(config) => {
+                playback.run_playlist_intelligence(config, false);
+            }
+            AppCommand::ApplyPlaylistIntelligence(config) => {
+                playback.run_playlist_intelligence(config, true);
+            }
+
+            // --- Milestone 21: Local-First Music Discovery Engine ---
+            AppCommand::LoadDiscoveryHub { force_refresh } => {
+                let api = Arc::clone(innertube);
+                let db_opt = db.clone();
+                let signed_in = current_session.is_some();
+                let tx = event_tx.clone();
+                let wk = Arc::clone(waker);
+                tokio::spawn(async move {
+                    // 1. Always compute fresh local SQLite profile immediately (0 network latency).
+                    let local_profile = if let Some(db) = &db_opt {
+                        db.compute_local_discovery().await.unwrap_or_default()
+                    } else {
+                        gt_core::LocalDiscoveryProfile::default()
+                    };
+
+                    // 2. If a fresh online cache exists and user did not force refresh, blend with
+                    //    fresh local profile and return immediately!
+                    if !force_refresh
+                        && let Some(db) = &db_opt
+                        && let Ok(Some(mut cached)) = db.load_discovery_hub_cache(14_400).await
+                    {
+                        cached.local_profile = local_profile.clone();
+                        let mut combined = local_profile.local_playlists.clone();
+                        for pl in cached.discovery_playlists {
+                            if !pl.is_local_first {
+                                combined.push(pl);
+                            }
+                        }
+                        cached.discovery_playlists = combined;
+                        emit(&tx, &wk, AppEvent::DiscoveryHubLoaded(Box::new(cached)));
+                        return;
+                    }
+
+                    // 3. Emit instant local-first Discovery Hub right away before fetching online shelves!
+                    let instant_local = gt_core::DiscoveryHubData {
+                        discovery_playlists: local_profile.local_playlists.clone(),
+                        local_profile: local_profile.clone(),
+                        online_enriched: false,
+                        last_updated_label: "Loading…".to_string(),
+                        ..Default::default()
+                    };
+                    emit(
+                        &tx,
+                        &wk,
+                        AppEvent::DiscoveryHubLoaded(Box::new(instant_local)),
+                    );
+
+                    // 4. Augment with Similar Artists, Recently Released Albums & History Radio!
+                    let mut subscribed: Vec<(String, Option<String>)> = Vec::new();
+                    if signed_in
+                        && let Ok(artists_feed) =
+                            api.browse_library(gt_core::LibraryTab::Artists, None).await
+                    {
+                        for shelf in artists_feed.shelves {
+                            for item in shelf.items {
+                                let bid = item
+                                    .browse_id
+                                    .or(item.artist_browse_id)
+                                    .filter(|b| b.starts_with("UC"));
+                                subscribed.push((item.title, bid));
+                            }
+                        }
+                    }
+
+                    let recent_ids = if let Some(db) = &db_opt {
+                        db.recent_played_video_ids(40).await.unwrap_or_default()
+                    } else {
+                        std::collections::HashSet::new()
+                    };
+
+                    let mut hub = gt_innertube::build_discovery_hub(
+                        api,
+                        local_profile,
+                        subscribed,
+                        recent_ids,
+                    )
+                    .await;
+                    hub.last_updated_label = chrono::Local::now().format("%H:%M").to_string();
+                    if let Some(db) = &db_opt {
+                        let _ = db.save_discovery_hub_cache(&hub).await;
+                    }
+                    emit(&tx, &wk, AppEvent::DiscoveryHubLoaded(Box::new(hub)));
+                });
+            }
+            AppCommand::ExploreGenre { genre } => {
+                let api = Arc::clone(innertube);
+                let tx = event_tx.clone();
+                let wk = Arc::clone(waker);
+                tokio::spawn(async move {
+                    let result = gt_innertube::explore_genre_catalog(api, &genre).await;
+                    emit(&tx, &wk, AppEvent::GenreExplorationLoaded(result));
+                });
+            }
             _ => {}
         }
         false

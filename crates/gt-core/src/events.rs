@@ -1,11 +1,12 @@
 use crate::{
     AccountProfile, ActiveAlarmState, ArtworkPayload, AudioQuality, AudioTelemetry, AuthStatus,
-    CastState, DetailPage, DislikeStats, FeedPage, ImportPreviewState, IntegrationConfig,
-    IntegrationStatus, JamRoomState, LibraryTab, LikeRating, LocalTrack, LyricsDocument, MediaItem,
-    MediaMode, OfflineCacheEntry, OfflineCacheStats, PlaybackSnapshot, PlaylistPrivacy, QueueState,
-    RecapPeriod, RecapReport, SearchFilter, SearchPage, Shelf, SmartPlaylist, SmartPlaylistRule,
-    SoundLabState, SponsorSegment, TrackAnalysis, TrackChapter, TrackComment, TrackOverride,
-    UpdateInfo, VideoFramePayload, VideoVariant, WakeAlarm,
+    CastState, DetailPage, DiscoveryHubData, DislikeStats, FeedPage, GenreExplorationResult,
+    ImportPreviewState, IntegrationConfig, IntegrationStatus, JamRoomState, LibraryTab, LikeRating,
+    LocalTrack, LyricsDocument, MediaItem, MediaMode, OfflineCacheEntry, OfflineCacheStats,
+    PlaybackSnapshot, PlaylistIntelligenceConfig, PlaylistIntelligencePreview, PlaylistPrivacy,
+    QueueState, RecapPeriod, RecapReport, SearchFilter, SearchPage, Shelf, SmartPlaylist,
+    SmartPlaylistRule, SoundLabState, SponsorSegment, TrackAnalysis, TrackChapter, TrackComment,
+    TrackOverride, UpdateInfo, VideoFramePayload, VideoVariant, WakeAlarm,
 };
 
 /// Commands sent from the `rust-glass` UI thread to the background Tokio runtime.
@@ -301,6 +302,23 @@ pub enum AppCommand {
     ConnectCastDevice(String),
     DisconnectCast,
     CastSetVolume(f32),
+
+    // --- Milestone 20: Advanced Playlist Intelligence ---
+    /// Computes an interactive visual preview of the optimized queue progression without mutating queue.
+    PreviewPlaylistIntelligence(PlaylistIntelligenceConfig),
+    /// Applies the optimized ordering, deduplication, and automatic per-track transitions to the queue.
+    ApplyPlaylistIntelligence(PlaylistIntelligenceConfig),
+
+    // --- Milestone 21: Local-First Music Discovery Engine ---
+    /// Loads local SQLite discovery (Forgotten Favorites, Time Capsule, Local Mixes) and augments
+    /// with Similar Artists, Recently Released Albums, and Listening-History Recommendations.
+    LoadDiscoveryHub {
+        force_refresh: bool,
+    },
+    /// Explores fresh albums and tracks for a selected genre.
+    ExploreGenre {
+        genre: String,
+    },
 }
 
 /// Live runtime status of the LAN Phone Web Remote & OBS Streamer Overlay HTTP/WS server.
@@ -496,4 +514,11 @@ pub enum AppEvent {
 
     // --- Milestone 19 Events ---
     CastStateUpdated(CastState),
+
+    // --- Milestone 20 Events ---
+    PlaylistIntelligencePreviewReady(PlaylistIntelligencePreview),
+
+    // --- Milestone 21 Events ---
+    DiscoveryHubLoaded(Box<DiscoveryHubData>),
+    GenreExplorationLoaded(GenreExplorationResult),
 }

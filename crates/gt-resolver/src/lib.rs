@@ -85,6 +85,7 @@ impl CompositeResolver {
             return Ok(cached);
         }
 
+        let mut primary_err: Option<ResolverError> = None;
         let mut last_err = ResolverError::NoPlayableFormat {
             video_id: video_id.to_string(),
         };
@@ -110,9 +111,25 @@ impl CompositeResolver {
                         error = %err,
                         "stream resolver strategy failed; trying next fallback"
                     );
-                    last_err = err;
+                    if primary_err.is_none() {
+                        primary_err = Some(err);
+                    } else {
+                        last_err = err;
+                    }
                 }
             }
+        }
+
+        // Preserve the real primary InnerTube error whenever fallback failed solely because
+        // `yt-dlp` is not installed on PATH, so diagnostics report the true YouTube response.
+        if let Some(first) = primary_err {
+            if matches!(&last_err, ResolverError::FallbackFailed(msg) if msg.contains("not available on PATH"))
+            {
+                return Err(first);
+            }
+            return Err(ResolverError::Unplayable(format!(
+                "{first} (fallback also failed: {last_err})"
+            )));
         }
 
         Err(last_err)
