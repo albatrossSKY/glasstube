@@ -1,9 +1,19 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use gt_core::{OfflineCacheEntry, OfflineCacheStats, ResolvedStream};
 use gt_db::Database;
-use tracing::{debug, info};
+use reqwest::header::{CONTENT_RANGE, RANGE, USER_AGENT};
+use tokio::io::AsyncWriteExt;
+use tracing::{debug, info, warn};
+
+/// Download audio streams in 1 MB ranged slices. YouTube's `googlevideo.com` CDN throttles or
+/// drops full-file un-ranged GETs mid-body, whereas ranged chunks transfer at full line speed
+/// without hitting per-request timeouts or buffering the entire song in RAM.
+const DOWNLOAD_CHUNK_BYTES: u64 = 1024 * 1024;
+const CHUNK_TIMEOUT: Duration = Duration::from_secs(20);
+const MAX_CHUNK_RETRIES: usize = 3;
 
 /// Manages explicit offline downloads (`pinned = true`) and predictive queue pre-caching
 /// (`pinned = false`) with automatic LRU quota enforcement.
@@ -59,23 +69,16 @@ impl OfflineCacheManager {
             .collect();
         let file_path = self.cache_dir.join(format!("{safe_id}.{ext}"));
 
-        let bytes = self
-            .http
-            .get(&stream.url)
-            .header(
-                reqwest::header::USER_AGENT,
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36",
-            )
-            .send()
-            .await
-            .context("offline cache download request failed")?
-            .error_for_status()?
-            .bytes()
-            .await?;
-
-        let size_bytes = bytes.len() as u64;
         let tmp_path = file_path.with_extension("part");
-        tokio::fs::write(&tmp_path, &bytes).await?;
+        let download_res = self.download_to_file(stream, &tmp_path).await;
+        let size_bytes = match download_res {
+            Ok(n) => n,
+            Err(err) => {
+                let _ = tokio::fs::remove_file(&tmp_path).await;
+                return Err(err);
+            }
+        };
+
         if tokio::fs::rename(&tmp_path, &file_path).await.is_err() {
             let _ = tokio::fs::remove_file(&file_path).await;
             tokio::fs::rename(&tmp_path, &file_path).await?;
@@ -103,6 +106,150 @@ impl OfflineCacheManager {
             "cached audio track locally"
         );
         Ok(entry)
+    }
+
+    async fn download_to_file(&self, stream: &ResolvedStream, dest: &Path) -> Result<u64> {
+        let mut file = tokio::fs::File::create(dest)
+            .await
+            .with_context(|| format!("failed creating temp cache file {}", dest.display()))?;
+
+        let use_query_range = stream.url.contains("googlevideo.com");
+        let ua = matching_user_agent(&stream.url);
+        let mut total_len = stream
+            .content_length
+            .filter(|&n| n > 0)
+            .or_else(|| extract_clen_from_url(&stream.url));
+        let mut offset: u64 = 0;
+
+        loop {
+            if let Some(total) = total_len
+                && offset >= total
+            {
+                break;
+            }
+
+            let end = match total_len {
+                Some(total) => (offset + DOWNLOAD_CHUNK_BYTES - 1).min(total - 1),
+                None => offset + DOWNLOAD_CHUNK_BYTES - 1,
+            };
+
+            let (chunk, status, discovered_total) = self
+                .fetch_chunk_with_retry(&stream.url, ua, use_query_range, offset, end)
+                .await?;
+
+            if total_len.is_none()
+                && let Some(discovered) = discovered_total
+                && discovered > 0
+            {
+                total_len = Some(discovered);
+            }
+
+            if chunk.is_empty() {
+                break;
+            }
+
+            file.write_all(&chunk).await?;
+            offset += chunk.len() as u64;
+
+            // If a non-googlevideo server ignored the Range header and returned the entire body (HTTP 200), stop.
+            if !use_query_range && status == 200 {
+                break;
+            }
+            // When total length is unknown, a short chunk indicates EOF.
+            if total_len.is_none() && (chunk.len() as u64) < DOWNLOAD_CHUNK_BYTES {
+                break;
+            }
+        }
+
+        file.flush().await?;
+        drop(file);
+
+        if offset == 0 {
+            bail!("downloaded audio stream was empty");
+        }
+        Ok(offset)
+    }
+
+    async fn fetch_chunk_with_retry(
+        &self,
+        url: &str,
+        ua: &str,
+        use_query_range: bool,
+        start: u64,
+        end: u64,
+    ) -> Result<(Vec<u8>, u16, Option<u64>)> {
+        let mut last_err: Option<anyhow::Error> = None;
+        for attempt in 1..=MAX_CHUNK_RETRIES {
+            let req = if use_query_range {
+                let sep = if url.contains('?') { '&' } else { '?' };
+                let ranged_url = format!("{url}{sep}range={start}-{end}");
+                self.http.get(&ranged_url).header(USER_AGENT, ua)
+            } else {
+                let range_header = format!("bytes={start}-{end}");
+                self.http
+                    .get(url)
+                    .header(RANGE, range_header)
+                    .header(USER_AGENT, ua)
+            };
+
+            match req.timeout(CHUNK_TIMEOUT).send().await {
+                Ok(resp) => {
+                    let status = resp.status();
+                    if !status.is_success() && status.as_u16() != 206 {
+                        let code = status.as_u16();
+                        let err =
+                            anyhow::anyhow!("HTTP {status} downloading chunk bytes={start}-{end}");
+                        if code == 403 || code == 404 || code == 410 {
+                            return Err(err);
+                        }
+                        last_err = Some(err);
+                    } else {
+                        let discovered = resp
+                            .headers()
+                            .get(CONTENT_RANGE)
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(|s| s.rsplit('/').next())
+                            .and_then(|s| s.parse::<u64>().ok())
+                            .or_else(|| {
+                                (!use_query_range && status.as_u16() == 200)
+                                    .then(|| resp.content_length())
+                                    .flatten()
+                            });
+
+                        match resp.bytes().await {
+                            Ok(bytes) => return Ok((bytes.to_vec(), status.as_u16(), discovered)),
+                            Err(err) => {
+                                warn!(
+                                    attempt,
+                                    start, end, "offline chunk read error, retrying: {err}"
+                                );
+                                last_err = Some(
+                                    anyhow::Error::new(err)
+                                        .context(format!("reading chunk bytes={start}-{end}")),
+                                );
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    warn!(
+                        attempt,
+                        start, end, "offline chunk request failed, retrying: {err}"
+                    );
+                    last_err = Some(
+                        anyhow::Error::new(err)
+                            .context(format!("requesting chunk bytes={start}-{end}")),
+                    );
+                }
+            }
+
+            if attempt < MAX_CHUNK_RETRIES {
+                tokio::time::sleep(Duration::from_millis(250 * attempt as u64)).await;
+            }
+        }
+
+        Err(last_err
+            .unwrap_or_else(|| anyhow::anyhow!("chunk download failed bytes={start}-{end}")))
     }
 
     /// Evicts oldest non-pinned cached tracks until total disk usage fits within `quota_bytes`.
@@ -184,5 +331,133 @@ pub fn cache_entry_to_resolved_stream(entry: &OfflineCacheEntry) -> ResolvedStre
         } else {
             "Smart Pre-Cache".into()
         },
+    }
+}
+
+fn matching_user_agent(url: &str) -> &'static str {
+    if url.contains("c=IOS_PRODUCER") {
+        "com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
+    } else if url.contains("c=ANDROID_VR") {
+        "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
+    } else if url.contains("c=IOS") {
+        "com.google.ios.youtube/21.26.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
+    } else {
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36"
+    }
+}
+
+fn extract_clen_from_url(url: &str) -> Option<u64> {
+    let query = url.split_once('?')?.1;
+    for pair in query.split('&') {
+        if let Some(val) = pair.strip_prefix("clen=")
+            && let Ok(n) = val.parse::<u64>()
+            && n > 0
+        {
+            return Some(n);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gt_core::AudioCodec;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn extracts_clen_from_googlevideo_url() {
+        let url =
+            "https://rr3---sn.googlevideo.com/videoplayback?expire=1&clen=4821903&c=ANDROID_VR";
+        assert_eq!(extract_clen_from_url(url), Some(4_821_903));
+        assert!(matching_user_agent(url).contains("vr.oculus"));
+    }
+
+    #[tokio::test]
+    async fn downloads_chunked_stream_into_offline_cache() {
+        // Build a 2.3 MB deterministic synthetic audio payload requiring 3 ranged chunks.
+        let payload_len: usize = 2 * 1024 * 1024 + 300_000;
+        let payload: Vec<u8> = (0..payload_len).map(|i| (i % 251) as u8).collect();
+        let server_payload = std::sync::Arc::new(payload.clone());
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            for _ in 0..8 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let data = std::sync::Arc::clone(&server_payload);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let range_line = req
+                        .lines()
+                        .find(|l| l.to_ascii_lowercase().starts_with("range:"))
+                        .unwrap_or("");
+                    let (start, end) = range_line
+                        .split_once("bytes=")
+                        .and_then(|(_, r)| r.trim().split_once('-'))
+                        .and_then(|(s, e)| {
+                            Some((s.parse::<usize>().ok()?, e.parse::<usize>().ok()?))
+                        })
+                        .unwrap_or((0, data.len() - 1));
+                    let end = end.min(data.len() - 1);
+                    let slice = &data[start..=end];
+                    let header = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Type: audio/webm\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        data.len(),
+                        slice.len()
+                    );
+                    let _ = sock.write_all(header.as_bytes()).await;
+                    let _ = sock.write_all(slice).await;
+                });
+            }
+        });
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "gt_offline_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let db = Database::open_in_memory().await.unwrap();
+        let mgr = OfflineCacheManager::new(reqwest::Client::new(), temp_dir.clone(), 64);
+
+        let stream = ResolvedStream {
+            video_id: "test_chunked_vid".into(),
+            url: format!("http://{addr}/audio.webm"),
+            mime_type: "audio/webm".into(),
+            codec: AudioCodec::Opus,
+            itag: 251,
+            bitrate_bps: 160_000,
+            sample_rate_hz: 48_000,
+            bit_depth: None,
+            channels: 2,
+            content_length: None,
+            duration_ms: Some(180_000),
+            local_file_path: None,
+            loudness_db: None,
+            expires_at_epoch: None,
+            playback_tracking_url: None,
+            watchtime_tracking_url: None,
+            resolver_source: "Test".into(),
+        };
+
+        let entry = mgr
+            .cache_stream(&db, &stream, "Chunked Test", "Artist", true)
+            .await
+            .expect("chunked offline download should succeed");
+
+        assert_eq!(entry.size_bytes, payload_len as u64);
+        let written = tokio::fs::read(&entry.file_path).await.unwrap();
+        assert_eq!(written, payload);
+
+        server.abort();
+        let _ = tokio::fs::remove_dir_all(&temp_dir).await;
     }
 }

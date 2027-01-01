@@ -194,17 +194,8 @@ impl CastManager {
                 let bytes = if let Some(local) = &stream.local_file_path {
                     tokio::fs::read(local).await?
                 } else {
-                    self.http
-                        .get(&stream.url)
-                        .header(
-                            "User-Agent",
-                            "com.google.android.apps.youtube.vr.oculus/1.56.21 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
-                        )
-                        .send()
+                    download_stream_bytes_chunked(&self.http, &stream.url, stream.content_length)
                         .await?
-                        .bytes()
-                        .await?
-                        .to_vec()
                 };
                 ap.stream_audio_bytes(bytes, ext).await?;
             }
@@ -346,4 +337,87 @@ impl CastManager {
         self.state.status_note = Some("Disconnected from speaker/TV.".into());
         self.state.clone()
     }
+}
+
+async fn download_stream_bytes_chunked(
+    http: &reqwest::Client,
+    url: &str,
+    known_len: Option<u64>,
+) -> Result<Vec<u8>> {
+    const CHUNK_BYTES: u64 = 1024 * 1024;
+    let use_query_range = url.contains("googlevideo.com");
+    let ua = if url.contains("c=IOS_PRODUCER") {
+        "com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
+    } else if url.contains("c=ANDROID_VR") {
+        "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
+    } else if url.contains("c=IOS") {
+        "com.google.ios.youtube/21.26.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
+    } else {
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36"
+    };
+
+    let mut total_len = known_len.filter(|&n| n > 0).or_else(|| {
+        url.split_once('?')?
+            .1
+            .split('&')
+            .find_map(|p| p.strip_prefix("clen=")?.parse::<u64>().ok())
+            .filter(|&n| n > 0)
+    });
+    let mut out = Vec::new();
+    let mut offset: u64 = 0;
+
+    loop {
+        if let Some(total) = total_len
+            && offset >= total
+        {
+            break;
+        }
+        let end = match total_len {
+            Some(total) => (offset + CHUNK_BYTES - 1).min(total - 1),
+            None => offset + CHUNK_BYTES - 1,
+        };
+
+        let req = if use_query_range {
+            let sep = if url.contains('?') { '&' } else { '?' };
+            let ranged_url = format!("{url}{sep}range={offset}-{end}");
+            http.get(&ranged_url)
+                .header(reqwest::header::USER_AGENT, ua)
+        } else {
+            http.get(url)
+                .header(reqwest::header::RANGE, format!("bytes={offset}-{end}"))
+                .header(reqwest::header::USER_AGENT, ua)
+        };
+
+        let resp = req
+            .timeout(std::time::Duration::from_secs(20))
+            .send()
+            .await?
+            .error_for_status()?;
+        let status = resp.status().as_u16();
+        if total_len.is_none() {
+            total_len = resp
+                .headers()
+                .get(reqwest::header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.rsplit('/').next())
+                .and_then(|s| s.parse::<u64>().ok());
+        }
+        let chunk = resp.bytes().await?;
+        if chunk.is_empty() {
+            break;
+        }
+        out.extend_from_slice(&chunk);
+        offset += chunk.len() as u64;
+        if !use_query_range && status == 200 {
+            break;
+        }
+        if total_len.is_none() && (chunk.len() as u64) < CHUNK_BYTES {
+            break;
+        }
+    }
+
+    if out.is_empty() {
+        anyhow::bail!("downloaded audio stream for AirPlay was empty");
+    }
+    Ok(out)
 }

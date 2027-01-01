@@ -1504,3 +1504,39 @@ async fn playback_health_live_probe() {
     assert!(report.container_valid);
     assert!(report.bytes_probed >= 1024);
 }
+
+#[tokio::test]
+#[ignore = "live YouTube offline download check"]
+async fn live_offline_download_probe() {
+    let http = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(5))
+        .timeout(std::time::Duration::from_secs(18))
+        .pool_max_idle_per_host(16)
+        .tcp_nodelay(true)
+        .build()
+        .expect("reqwest client");
+    let resolver = gt_resolver::CompositeResolver::new(http.clone());
+    let stream = resolver
+        .resolve("dQw4w9WgXcQ", gt_core::AudioQuality::High, None, false)
+        .await
+        .expect("resolve live stream");
+    let temp_dir = std::env::temp_dir().join(format!(
+        "gt_live_offline_probe_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let db = gt_db::Database::open_in_memory().await.unwrap();
+    let mgr = gt_local::OfflineCacheManager::new(http, temp_dir.clone(), 256);
+    let entry = mgr
+        .cache_stream(&db, &stream, "Live Probe Track", "Artist", true)
+        .await
+        .expect("live chunked offline download should succeed");
+    println!(
+        "Live offline download succeeded: {} bytes at {}",
+        entry.size_bytes, entry.file_path
+    );
+    assert!(entry.size_bytes > 500_000);
+    let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+}

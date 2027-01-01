@@ -381,6 +381,11 @@ impl PlaybackController {
                             });
                         }
                         Err(err) => {
+                            warn!(
+                                video_id = %vid,
+                                title = %item.title,
+                                "offline download failed: {err:#}"
+                            );
                             let _ = tx.send(AppEvent::Toast {
                                 message: format!("Offline download failed: {err}"),
                                 is_error: true,

@@ -2,6 +2,15 @@
 
 All notable changes to **GlassTube** are documented in this file.
 
+## [0.3.3] — 2027-01-01
+
+### Fixed
+- **Offline Downloads (`error decoding response body`) & AirPlay stream fetching (`gt-local`, `gt-cast`, `gt-app`)**:
+  - Replaced single un-ranged full-file `GET` requests with 1 MB ranged chunk downloads (`&range=start-end` for `googlevideo.com`, `Range` header for other hosts) using client-matched User-Agents (`ANDROID_VR` / `IOS_PRODUCER` / `IOS`), per-chunk 20s timeouts, automatic 3x retries, and direct streaming writes to `.part` files before atomic rename.
+  - Added `warn!` console logging when offline downloads fail so errors are always visible in logs as well as the in-app toast.
+
+---
+
 ## [0.3.2] — 2027-01-01
 
 ### Fixed
