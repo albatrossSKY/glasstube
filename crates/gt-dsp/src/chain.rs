@@ -68,6 +68,11 @@ impl DspChain {
         self.bypass = bypass;
     }
 
+    /// Returns `true` when the DSP chain is guaranteed to pass samples through bit-for-bit unchanged.
+    pub fn is_bypassed(&self) -> bool {
+        self.bypass || self.state.bit_perfect
+    }
+
     pub fn set_track_volume_db(&mut self, db: f32) {
         self.track_gain = 10.0_f32.powf(db.clamp(-18.0, 12.0) / 20.0);
     }

@@ -497,6 +497,22 @@ impl PlaybackController {
         let tx = self.event_tx.clone();
         let waker = Arc::clone(&self.waker);
         tokio::spawn(async move {
+            if let Ok(report) = cache.audit_and_repair_cache(&db).await
+                && report.total_repaired() > 0
+            {
+                let _ = tx.send(AppEvent::Toast {
+                    message: format!(
+                        "Offline cache self-healed ({} issue{} cleaned).",
+                        report.total_repaired(),
+                        if report.total_repaired() == 1 {
+                            ""
+                        } else {
+                            "s"
+                        }
+                    ),
+                    is_error: false,
+                });
+            }
             if let Ok((entries, stats)) = cache.stats(&db).await {
                 let _ = tx.send(AppEvent::OfflineCacheLoaded { entries, stats });
                 if let Some(w) = waker.lock().as_ref() {

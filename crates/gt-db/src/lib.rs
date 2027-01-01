@@ -15,6 +15,14 @@ use gt_core::{
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{Row, SqlitePool};
 
+/// Result of running SQLite `PRAGMA integrity_check` and `PRAGMA foreign_key_check`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DbHealthReport {
+    pub integrity_ok: bool,
+    pub integrity_messages: Vec<String>,
+    pub foreign_key_violations: usize,
+}
+
 /// Async SQLite database handle backing local metadata, accounts, overrides, and analytics.
 #[derive(Debug, Clone)]
 pub struct Database {
@@ -44,6 +52,152 @@ impl Database {
         let db = Self { pool };
         db.migrate().await?;
         Ok(db)
+    }
+
+    /// Opens a persistent SQLite database with automatic integrity verification, hot `.bak`
+    /// maintenance, and corruption recovery.
+    ///
+    /// Returns `(database, recovered_from_corruption)`:
+    /// - When healthy, refreshes `<path>.bak` via atomic `VACUUM INTO` and returns `recovered = false`.
+    /// - If the primary DB cannot be opened, fails migrations, or fails `PRAGMA integrity_check`,
+    ///   quarantines the damaged DB + WAL/SHM sidecars as `<path>.corrupt.<epoch>`, restores from
+    ///   `<path>.bak` when valid, or initializes a fresh migrated DB if no valid backup exists,
+    ///   returning `recovered = true`.
+    pub async fn open_with_recovery(path: &Path) -> Result<(Self, bool)> {
+        let bak_path = backup_path_for(path);
+
+        let header_valid = has_valid_sqlite_header_or_empty(path);
+        if !header_valid {
+            tracing::error!(
+                path = %path.display(),
+                "SQLite database file header is corrupted; initiating automatic recovery"
+            );
+        }
+
+        if header_valid {
+            if let Ok(db) = Self::open(path).await {
+                match db.verify_integrity().await {
+                    Ok(report) if report.integrity_ok => {
+                        if let Err(err) = db.backup_to(&bak_path).await {
+                            tracing::warn!(
+                                path = %bak_path.display(),
+                                "non-fatal SQLite hot backup skipped: {err:#}"
+                            );
+                        }
+                        return Ok((db, false));
+                    }
+                    Ok(report) => {
+                        tracing::error!(
+                            path = %path.display(),
+                            messages = ?report.integrity_messages,
+                            "SQLite integrity_check failed; initiating automatic recovery"
+                        );
+                        db.pool.close().await;
+                    }
+                    Err(err) => {
+                        tracing::error!(
+                            path = %path.display(),
+                            "SQLite integrity probe errored ({err:#}); initiating automatic recovery"
+                        );
+                        db.pool.close().await;
+                    }
+                }
+            } else {
+                tracing::error!(
+                    path = %path.display(),
+                    "failed opening SQLite database; initiating automatic recovery"
+                );
+            }
+        }
+
+        quarantine_corrupt_sqlite_files(path);
+
+        if bak_path.exists() {
+            if let Err(err) = std::fs::copy(&bak_path, path) {
+                tracing::warn!(
+                    backup = %bak_path.display(),
+                    "failed copying SQLite backup into place: {err}"
+                );
+            } else if let Ok(restored) = Self::open(path).await {
+                if let Ok(report) = restored.verify_integrity().await
+                    && report.integrity_ok
+                {
+                    tracing::warn!(
+                        path = %path.display(),
+                        backup = %bak_path.display(),
+                        "recovered SQLite database from healthy backup snapshot"
+                    );
+                    return Ok((restored, true));
+                }
+                restored.pool.close().await;
+                remove_sqlite_file_set(path);
+            } else {
+                remove_sqlite_file_set(path);
+            }
+        }
+
+        let fresh = Self::open(path).await.with_context(|| {
+            format!("failed initializing fresh SQLite DB at {}", path.display())
+        })?;
+        let _ = fresh.backup_to(&bak_path).await;
+        tracing::warn!(
+            path = %path.display(),
+            "initialized fresh SQLite database after quarantining unrecoverable file"
+        );
+        Ok((fresh, true))
+    }
+
+    /// Runs `PRAGMA integrity_check` and `PRAGMA foreign_key_check` against this SQLite database.
+    pub async fn verify_integrity(&self) -> Result<DbHealthReport> {
+        let rows = sqlx::query("PRAGMA integrity_check")
+            .fetch_all(&self.pool)
+            .await
+            .context("PRAGMA integrity_check failed")?;
+        let integrity_messages: Vec<String> =
+            rows.into_iter().map(|r| r.get::<String, _>(0)).collect();
+        let integrity_ok =
+            integrity_messages.len() == 1 && integrity_messages[0].eq_ignore_ascii_case("ok");
+
+        let fk_rows = sqlx::query("PRAGMA foreign_key_check")
+            .fetch_all(&self.pool)
+            .await
+            .unwrap_or_default();
+
+        Ok(DbHealthReport {
+            integrity_ok,
+            integrity_messages,
+            foreign_key_violations: fk_rows.len(),
+        })
+    }
+
+    /// Creates a consistent online backup at `dest` using SQLite's `VACUUM INTO` written to a
+    /// temporary sibling file and atomically renamed into place.
+    pub async fn backup_to(&self, dest: &Path) -> Result<()> {
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let tmp_name = format!(
+            ".{}.tmp",
+            dest.file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("glasstube.db.bak")
+        );
+        let tmp_path = dest.with_file_name(tmp_name);
+        let _ = std::fs::remove_file(&tmp_path);
+
+        let tmp_str = tmp_path.to_string_lossy().into_owned();
+        sqlx::query("VACUUM INTO ?")
+            .bind(&tmp_str)
+            .execute(&self.pool)
+            .await
+            .with_context(|| format!("SQLite VACUUM INTO {} failed", tmp_path.display()))?;
+
+        if std::fs::rename(&tmp_path, dest).is_err() {
+            let _ = std::fs::remove_file(dest);
+            std::fs::rename(&tmp_path, dest)
+                .with_context(|| format!("failed finalizing SQLite backup {}", dest.display()))?;
+        }
+        Ok(())
     }
 
     /// Opens an isolated in-memory SQLite database for automated testing.
@@ -1455,6 +1609,66 @@ impl Database {
     }
 }
 
+fn has_valid_sqlite_header_or_empty(db_path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(meta) = std::fs::metadata(db_path) else {
+        return true; // file does not exist yet
+    };
+    if meta.len() == 0 {
+        return true;
+    }
+    if meta.len() < 16 {
+        return false;
+    }
+    let Ok(mut f) = std::fs::File::open(db_path) else {
+        return false;
+    };
+    let mut header = [0u8; 16];
+    f.read_exact(&mut header).is_ok() && &header == b"SQLite format 3\0"
+}
+
+fn backup_path_for(db_path: &Path) -> std::path::PathBuf {
+    let mut os = db_path.as_os_str().to_os_string();
+    os.push(".bak");
+    std::path::PathBuf::from(os)
+}
+
+fn sidecar_path_for(db_path: &Path, suffix: &str) -> std::path::PathBuf {
+    let mut os = db_path.as_os_str().to_os_string();
+    os.push(suffix);
+    std::path::PathBuf::from(os)
+}
+
+fn quarantine_corrupt_sqlite_files(db_path: &Path) {
+    let stamp = Utc::now().timestamp();
+    let quarantine_suffix = format!(".corrupt.{stamp}");
+    for suffix in ["", "-wal", "-shm"] {
+        let src = if suffix.is_empty() {
+            db_path.to_path_buf()
+        } else {
+            sidecar_path_for(db_path, suffix)
+        };
+        if src.exists() {
+            let dst = sidecar_path_for(&src, &quarantine_suffix);
+            if std::fs::rename(&src, &dst).is_err() {
+                let _ = std::fs::copy(&src, &dst);
+                let _ = std::fs::remove_file(&src);
+            }
+        }
+    }
+}
+
+fn remove_sqlite_file_set(db_path: &Path) {
+    for suffix in ["", "-wal", "-shm"] {
+        let p = if suffix.is_empty() {
+            db_path.to_path_buf()
+        } else {
+            sidecar_path_for(db_path, suffix)
+        };
+        let _ = std::fs::remove_file(&p);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1730,5 +1944,90 @@ mod tests {
             .expect("corrupt checksum");
         // Re-running migrate() must automatically reconcile and succeed cleanly.
         db.migrate().await.expect("reconcile migration checksums");
+    }
+
+    #[tokio::test]
+    async fn milestone24_database_integrity_backup_and_corruption_recovery() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "gt_db_recovery_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let source_db_path = temp_dir.join("source.db");
+        let db_path = temp_dir.join("glasstube.db");
+        let bak_path = backup_path_for(&db_path);
+
+        // 1. Open healthy DB, populate data, verify integrity, and write an online hot backup
+        //    at `glasstube.db.bak`.
+        let (db, recovered) = Database::open_with_recovery(&source_db_path)
+            .await
+            .expect("open fresh db");
+        assert!(!recovered);
+        db.set_kv("favorite_genre", "Synthwave").await.unwrap();
+        db.record_listen(
+            "vid_rec",
+            "Midnight City",
+            "M83",
+            None,
+            Some(240_000),
+            200_000,
+        )
+        .await
+        .unwrap();
+        let health = db.verify_integrity().await.unwrap();
+        assert!(health.integrity_ok);
+        assert_eq!(health.foreign_key_violations, 0);
+
+        db.backup_to(&bak_path).await.expect("hot backup");
+        assert!(bak_path.exists());
+        db.pool().close().await;
+        drop(db);
+
+        // 2. Simulate power-loss / disk corruption on `glasstube.db` with a valid `.bak` alongside it.
+        std::fs::write(
+            &db_path,
+            [0xDEu8, 0xAD, 0xBE, 0xEF, 0x00, 0xFF, 0x13, 0x37].repeat(512),
+        )
+        .unwrap();
+
+        // 3. Opening via open_with_recovery must quarantine the corrupt DB, restore from .bak,
+        //    and preserve all committed rows!
+        let (restored, was_recovered) = Database::open_with_recovery(&db_path)
+            .await
+            .expect("recover from backup");
+        assert!(was_recovered);
+        assert_eq!(
+            restored.get_kv("favorite_genre").await.unwrap().as_deref(),
+            Some("Synthwave")
+        );
+        let top_artists = restored.top_listened_artists(5).await.unwrap();
+        assert_eq!(top_artists, vec!["M83".to_string()]);
+        assert!(restored.verify_integrity().await.unwrap().integrity_ok);
+
+        // Quarantined .corrupt.* artifact should exist for forensic inspection.
+        let has_quarantined = std::fs::read_dir(&temp_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| e.file_name().to_string_lossy().contains(".corrupt."));
+        assert!(has_quarantined, "expected quarantined .corrupt.* DB file");
+        restored.pool().close().await;
+        drop(restored);
+
+        // 4. Corrupt DB with NO backup -> must quarantine and cleanly re-initialize a fresh DB.
+        let no_bak_db_path = temp_dir.join("unrecoverable.db");
+        std::fs::write(&no_bak_db_path, b"not a valid sqlite database at all").unwrap();
+        let (fresh, was_recovered_fresh) = Database::open_with_recovery(&no_bak_db_path)
+            .await
+            .expect("recover fresh db");
+        assert!(was_recovered_fresh);
+        assert!(fresh.verify_integrity().await.unwrap().integrity_ok);
+        assert_eq!(fresh.get_kv("favorite_genre").await.unwrap(), None);
+        fresh.pool().close().await;
+        drop(fresh);
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

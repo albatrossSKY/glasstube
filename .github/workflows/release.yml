@@ -23,12 +23,9 @@ jobs:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             artifact: glasstube-linux-x64
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            artifact: glasstube-macos-arm64
-          - os: macos-latest
-            target: x86_64-apple-darwin
-            artifact: glasstube-macos-x64
+          - os: macos-15
+            target: aarch64-apple-darwin,x86_64-apple-darwin
+            artifact: glasstube-macos
 
     steps:
       - uses: actions/checkout@v4
@@ -51,8 +48,15 @@ jobs:
       - name: Cache Cargo registry & build artifacts
         uses: Swatinem/rust-cache@v2
 
-      - name: Build release binary
+      - name: Build release binary (Windows / Linux)
+        if: runner.os != 'macOS'
         run: cargo build --release --locked -p gt-app --target ${{ matrix.target }}
+
+      - name: Build release binaries (macOS Apple Silicon + Intel)
+        if: runner.os == 'macOS'
+        run: |
+          cargo build --release --locked -p gt-app --target aarch64-apple-darwin
+          cargo build --release --locked -p gt-app --target x86_64-apple-darwin
 
       - name: Sign Windows binary (Authenticode)
         if: runner.os == 'Windows'
@@ -99,7 +103,7 @@ jobs:
           tar -czf "dist/${{ matrix.artifact }}.tar.gz" -C "target/${{ matrix.target }}/release" glasstube -C "../../../packaging/linux" glasstube.desktop -C "../icons" glasstube-256.png
           bash packaging/linux/build-deb.sh "$VERSION" amd64 "target/${{ matrix.target }}/release/glasstube"
 
-      - name: Package, Sign & Notarize macOS .app bundle & .dmg
+      - name: Package, Sign & Notarize macOS .app bundles & .dmgs (arm64 + x64)
         if: runner.os == 'macOS'
         env:
           APPLE_CERT_P12_BASE64: ${{ secrets.APPLE_CERT_P12_BASE64 }}
@@ -109,14 +113,9 @@ jobs:
           APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
         run: |
           set -euo pipefail
-          mkdir -p dist "GlassTube.app/Contents/MacOS" "GlassTube.app/Contents/Resources"
-          cp "target/${{ matrix.target }}/release/glasstube" "GlassTube.app/Contents/MacOS/glasstube"
-          chmod +x "GlassTube.app/Contents/MacOS/glasstube"
-          cp packaging/macos/Info.plist "GlassTube.app/Contents/Info.plist"
-          cp packaging/icons/glasstube.icns "GlassTube.app/Contents/Resources/glasstube.icns"
+          mkdir -p dist
 
-          DMG_PATH="dist/${{ matrix.artifact }}.dmg"
-
+          IDENTITY=""
           if [[ -n "${APPLE_CERT_P12_BASE64}" && -n "${APPLE_CERT_PASSWORD}" ]]; then
             KEYCHAIN_PATH="${RUNNER_TEMP}/glasstube-sign.keychain-db"
             KEYCHAIN_PASS="$(uuidgen)"
@@ -140,32 +139,51 @@ jobs:
               echo "::error::No 'Developer ID Application' identity found in imported .p12 certificate."
               exit 1
             fi
-
-            echo "Signing GlassTube.app with Developer ID identity: $IDENTITY"
-            codesign --force --deep --options runtime --timestamp --sign "$IDENTITY" GlassTube.app
-            codesign --verify --deep --strict --verbose=2 GlassTube.app
-
-            hdiutil create -volname "GlassTube" -srcfolder "GlassTube.app" -ov -format UDZO "$DMG_PATH"
-            codesign --force --timestamp --sign "$IDENTITY" "$DMG_PATH"
-
-            if [[ -n "${APPLE_ID}" && -n "${APPLE_TEAM_ID}" && -n "${APPLE_APP_PASSWORD}" ]]; then
-              echo "Submitting $DMG_PATH for Apple Notarization..."
-              xcrun notarytool submit "$DMG_PATH" \
-                --apple-id "$APPLE_ID" \
-                --team-id "$APPLE_TEAM_ID" \
-                --password "$APPLE_APP_PASSWORD" \
-                --wait
-              xcrun stapler staple "$DMG_PATH"
-              xcrun stapler validate "$DMG_PATH"
-              echo "Successfully signed, notarized, and stapled $DMG_PATH"
-            else
-              echo "::notice::Developer ID signed, but APPLE_ID / APPLE_TEAM_ID / APPLE_APP_PASSWORD not set — skipping notarization."
-            fi
           else
-            echo "::notice::APPLE_CERT_P12_BASE64 / APPLE_CERT_PASSWORD secrets not set — applying ad-hoc macOS signature (see docs/RELEASE_SIGNING.md)."
-            codesign --force --deep --sign - GlassTube.app
-            hdiutil create -volname "GlassTube" -srcfolder "GlassTube.app" -ov -format UDZO "$DMG_PATH"
+            echo "::notice::APPLE_CERT_P12_BASE64 / APPLE_CERT_PASSWORD secrets not set — applying ad-hoc macOS signatures (see docs/RELEASE_SIGNING.md)."
           fi
+
+          package_macos_target() {
+            local TARGET="$1"
+            local ARTIFACT="$2"
+            local DMG_PATH="dist/${ARTIFACT}.dmg"
+
+            rm -rf GlassTube.app
+            mkdir -p "GlassTube.app/Contents/MacOS" "GlassTube.app/Contents/Resources"
+            cp "target/${TARGET}/release/glasstube" "GlassTube.app/Contents/MacOS/glasstube"
+            chmod +x "GlassTube.app/Contents/MacOS/glasstube"
+            cp packaging/macos/Info.plist "GlassTube.app/Contents/Info.plist"
+            cp packaging/icons/glasstube.icns "GlassTube.app/Contents/Resources/glasstube.icns"
+
+            if [[ -n "$IDENTITY" ]]; then
+              echo "Signing GlassTube.app (${TARGET}) with Developer ID identity: $IDENTITY"
+              codesign --force --deep --options runtime --timestamp --sign "$IDENTITY" GlassTube.app
+              codesign --verify --deep --strict --verbose=2 GlassTube.app
+
+              hdiutil create -volname "GlassTube" -srcfolder "GlassTube.app" -ov -format UDZO "$DMG_PATH"
+              codesign --force --timestamp --sign "$IDENTITY" "$DMG_PATH"
+
+              if [[ -n "${APPLE_ID}" && -n "${APPLE_TEAM_ID}" && -n "${APPLE_APP_PASSWORD}" ]]; then
+                echo "Submitting $DMG_PATH for Apple Notarization..."
+                xcrun notarytool submit "$DMG_PATH" \
+                  --apple-id "$APPLE_ID" \
+                  --team-id "$APPLE_TEAM_ID" \
+                  --password "$APPLE_APP_PASSWORD" \
+                  --wait
+                xcrun stapler staple "$DMG_PATH"
+                xcrun stapler validate "$DMG_PATH"
+                echo "Successfully signed, notarized, and stapled $DMG_PATH"
+              else
+                echo "::notice::Developer ID signed, but APPLE_ID / APPLE_TEAM_ID / APPLE_APP_PASSWORD not set — skipping notarization."
+              fi
+            else
+              codesign --force --deep --sign - GlassTube.app
+              hdiutil create -volname "GlassTube" -srcfolder "GlassTube.app" -ov -format UDZO "$DMG_PATH"
+            fi
+          }
+
+          package_macos_target "aarch64-apple-darwin" "glasstube-macos-arm64"
+          package_macos_target "x86_64-apple-darwin" "glasstube-macos-x64"
 
       - name: Upload release artifacts
         uses: actions/upload-artifact@v4

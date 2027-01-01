@@ -114,6 +114,7 @@ pub struct AudioOutput {
     _stream: Stream,
     pub device_name: String,
     pub sample_rate_hz: u32,
+    pub sample_format_label: String,
     pub channels: u16,
     pub bit_perfect_status: BitPerfectStatus,
     pub producer: Producer<f32>,
@@ -224,6 +225,20 @@ fn format_rank(fmt: SampleFormat) -> u8 {
     }
 }
 
+pub fn sample_format_label(fmt: SampleFormat) -> &'static str {
+    match fmt {
+        SampleFormat::F32 => "F32",
+        SampleFormat::F64 => "F64",
+        SampleFormat::I32 => "I32",
+        SampleFormat::U32 => "U32",
+        SampleFormat::I16 => "I16",
+        SampleFormat::U16 => "U16",
+        SampleFormat::I8 => "I8",
+        SampleFormat::U8 => "U8",
+        _ => "PCM",
+    }
+}
+
 fn pick_rate_for_range(range: &SupportedStreamConfigRange, preferred: Option<u32>) -> SampleRate {
     let min = range.min_sample_rate().0;
     let max = range.max_sample_rate().0;
@@ -325,12 +340,14 @@ fn open_on_device(
     for (sample_format, stream_cfg, matched_exact_rate) in candidates {
         let sample_rate_hz = stream_cfg.sample_rate.0;
         let channels = stream_cfg.channels;
+        let format_label = sample_format_label(sample_format).to_string();
         let bit_perfect_status = evaluate_bit_perfect_status(
             bit_perfect_requested,
             matched_exact_rate,
             dsp_active,
             sample_rate_hz,
             preferred_sample_rate_hz,
+            channels,
             &actual_name,
         );
         controls.set_bit_perfect_unity(bit_perfect_status.intact);
@@ -358,6 +375,7 @@ fn open_on_device(
                         _stream: stream,
                         device_name: actual_name,
                         sample_rate_hz,
+                        sample_format_label: format_label,
                         channels,
                         bit_perfect_status,
                         producer,
@@ -419,6 +437,7 @@ pub fn evaluate_bit_perfect_status(
     dsp_active: bool,
     output_sr: u32,
     source_sr: Option<u32>,
+    output_channels: u16,
     device_name: &str,
 ) -> BitPerfectStatus {
     if !requested {
@@ -428,6 +447,17 @@ pub fn evaluate_bit_perfect_status(
             reason: format!(
                 "System Mixer ({:.1} kHz · {})",
                 output_sr as f32 / 1000.0,
+                device_name
+            ),
+        };
+    }
+
+    if output_channels < 2 {
+        return BitPerfectStatus {
+            requested: true,
+            intact: false,
+            reason: format!(
+                "Not intact — output device '{}' is mono (stereo downmix active)",
                 device_name
             ),
         };
@@ -481,6 +511,92 @@ pub fn evaluate_bit_perfect_status(
     }
 }
 
+/// Renders one hardware audio callback buffer from the lock-free SPSC ring buffer into `data`.
+///
+/// Extracted directly from the `cpal` real-time callback so both live playback and automated
+/// bit-perfect verification tests execute the exact same sample-handling path:
+/// - When `controls.is_bit_perfect_unity()` is `true` and `out_channels >= 2`, stereo samples
+///   are passed through at exact unity gain (`1.0`) with zero volume scaling, zero loudness
+///   normalization, and zero clipping/smoothing arithmetic.
+/// - When `out_channels == 1`, stereo input is safely downmixed to mono `(l + r) * 0.5`.
+/// - When `controls.is_paused()` is `true`, silence is emitted without consuming buffered audio.
+pub fn render_output_buffer<T>(
+    data: &mut [T],
+    out_channels: usize,
+    consumer: &mut Consumer<f32>,
+    controls: &SharedOutputControls,
+    smooth_gain: &mut f32,
+) -> u64
+where
+    T: SizedSample + FromSample<f32>,
+{
+    let out_channels = out_channels.max(1);
+    let paused = controls.is_paused();
+    let bit_perfect = controls.is_bit_perfect_unity();
+    let target_gain = if paused || (!bit_perfect && controls.is_muted()) {
+        0.0
+    } else if bit_perfect {
+        1.0
+    } else {
+        let vol = controls.volume();
+        (vol * vol) * controls.loudness_gain()
+    };
+
+    let mut frames_consumed = 0u64;
+
+    for frame in data.chunks_mut(out_channels) {
+        if !bit_perfect {
+            *smooth_gain += (target_gain - *smooth_gain) * 0.004;
+        }
+
+        if paused {
+            for sample in frame.iter_mut() {
+                *sample = T::from_sample(0.0_f32);
+            }
+            continue;
+        }
+
+        let (l, r) = match (consumer.pop(), consumer.pop()) {
+            (Ok(l), Ok(r)) => {
+                frames_consumed += 1;
+                (l, r)
+            }
+            (Ok(l), Err(_)) => {
+                frames_consumed += 1;
+                (l, l)
+            }
+            _ => (0.0, 0.0),
+        };
+
+        // In Bit-Perfect mode, pass decoded samples unchanged (unity gain 1.0).
+        let (l_out, r_out) = if bit_perfect {
+            (l, r)
+        } else {
+            (
+                (l * *smooth_gain).clamp(-1.0, 1.0),
+                (r * *smooth_gain).clamp(-1.0, 1.0),
+            )
+        };
+
+        if out_channels == 1 {
+            frame[0] = T::from_sample((l_out + r_out) * 0.5);
+        } else {
+            frame[0] = T::from_sample(l_out);
+            frame[1] = T::from_sample(r_out);
+            for extra in frame.iter_mut().skip(2) {
+                *extra = T::from_sample(0.0_f32);
+            }
+        }
+    }
+
+    if frames_consumed > 0 {
+        controls
+            .played_frames
+            .fetch_add(frames_consumed, Ordering::Relaxed);
+    }
+    frames_consumed
+}
+
 fn build_stream<T>(
     device: &Device,
     config: &StreamConfig,
@@ -497,69 +613,13 @@ where
         .build_output_stream(
             config,
             move |data: &mut [T], _| {
-                let paused = controls.is_paused();
-                let bit_perfect = controls.is_bit_perfect_unity();
-                let target_gain = if paused || (!bit_perfect && controls.is_muted()) {
-                    0.0
-                } else if bit_perfect {
-                    1.0
-                } else {
-                    let vol = controls.volume();
-                    (vol * vol) * controls.loudness_gain()
-                };
-
-                let mut frames_consumed = 0u64;
-
-                for frame in data.chunks_mut(out_channels) {
-                    if !bit_perfect {
-                        smooth_gain += (target_gain - smooth_gain) * 0.004;
-                    }
-
-                    if paused {
-                        for sample in frame.iter_mut() {
-                            *sample = T::from_sample(0.0_f32);
-                        }
-                        continue;
-                    }
-
-                    let (l, r) = match (consumer.pop(), consumer.pop()) {
-                        (Ok(l), Ok(r)) => {
-                            frames_consumed += 1;
-                            (l, r)
-                        }
-                        (Ok(l), Err(_)) => {
-                            frames_consumed += 1;
-                            (l, l)
-                        }
-                        _ => (0.0, 0.0),
-                    };
-
-                    // In Bit-Perfect mode, pass decoded samples unchanged (unity gain 1.0).
-                    let (l_out, r_out) = if bit_perfect {
-                        (l, r)
-                    } else {
-                        (
-                            (l * smooth_gain).clamp(-1.0, 1.0),
-                            (r * smooth_gain).clamp(-1.0, 1.0),
-                        )
-                    };
-
-                    if out_channels == 1 {
-                        frame[0] = T::from_sample((l_out + r_out) * 0.5);
-                    } else {
-                        frame[0] = T::from_sample(l_out);
-                        frame[1] = T::from_sample(r_out);
-                        for extra in frame.iter_mut().skip(2) {
-                            *extra = T::from_sample(0.0_f32);
-                        }
-                    }
-                }
-
-                if frames_consumed > 0 {
-                    controls
-                        .played_frames
-                        .fetch_add(frames_consumed, Ordering::Relaxed);
-                }
+                render_output_buffer(
+                    data,
+                    out_channels,
+                    &mut consumer,
+                    &controls,
+                    &mut smooth_gain,
+                );
             },
             |err| {
                 error!("audio output stream callback error: {err}");
@@ -571,17 +631,153 @@ where
 
 #[cfg(test)]
 mod tests {
+    use cpal::Sample;
+
     use super::*;
 
     #[test]
-    fn evaluates_bit_perfect_intact_and_mismatch_diagnostics() {
-        let ok = evaluate_bit_perfect_status(true, true, false, 44_100, Some(44_100), "DAC");
-        assert!(ok.intact);
-        assert!(ok.reason.starts_with("Intact"));
+    fn evaluates_bit_perfect_intact_mismatch_mono_and_disabled() {
+        for sr in [44_100u32, 48_000, 88_200, 96_000, 192_000] {
+            let ok = evaluate_bit_perfect_status(true, true, false, sr, Some(sr), 2, "Studio DAC");
+            assert!(ok.intact, "expected bit-perfect intact at {sr} Hz");
+            assert!(ok.reason.starts_with("Intact"));
+            assert!(!ok.reason.contains("bypassed"));
 
-        let mismatch = evaluate_bit_perfect_status(true, false, false, 48_000, Some(44_100), "DAC");
+            let ok_dsp =
+                evaluate_bit_perfect_status(true, true, true, sr, Some(sr), 2, "Studio DAC");
+            assert!(ok_dsp.intact);
+            assert!(ok_dsp.reason.contains("Sound Lab bypassed"));
+        }
+
+        let mismatch =
+            evaluate_bit_perfect_status(true, false, false, 48_000, Some(44_100), 2, "DAC");
         assert!(!mismatch.intact);
         assert!(mismatch.reason.contains("Not intact"));
+        assert!(mismatch.reason.contains("48.0 kHz"));
+        assert!(mismatch.reason.contains("44.1 kHz"));
+
+        let mono =
+            evaluate_bit_perfect_status(true, true, false, 48_000, Some(48_000), 1, "BT Headset");
+        assert!(!mono.intact);
+        assert!(mono.reason.contains("mono"));
+
+        let disabled =
+            evaluate_bit_perfect_status(false, true, false, 48_000, Some(48_000), 2, "Speakers");
+        assert!(!disabled.requested);
+        assert!(!disabled.intact);
+        assert!(disabled.reason.contains("System Mixer"));
+    }
+
+    #[test]
+    fn bit_perfect_render_preserves_f32_samples_bit_for_bit_ignoring_volume_and_loudness() {
+        let controls = SharedOutputControls::default();
+        controls.set_volume(0.20);
+        controls.set_loudness_gain(0.35);
+        controls.set_muted(true);
+        controls.set_bit_perfect_unity(true);
+
+        let input: Vec<f32> = vec![
+            0.0,
+            -0.0,
+            0.123_456_79,
+            -0.987_654_3,
+            0.5,
+            -0.5,
+            0.999_999_9,
+            -1.0,
+            1e-7,
+            -1e-7,
+            0.707_106_77,
+            -0.333_333_34,
+        ];
+        let (mut prod, mut cons) = RingBuffer::<f32>::new(64);
+        for &s in &input {
+            prod.push(s).unwrap();
+        }
+
+        let mut out = vec![0.0_f32; input.len()];
+        let mut smooth_gain = 0.05;
+        let frames = render_output_buffer(&mut out, 2, &mut cons, &controls, &mut smooth_gain);
+        assert_eq!(frames, (input.len() / 2) as u64);
+        assert_eq!(controls.played_frames(), (input.len() / 2) as u64);
+
+        // Exact IEEE-754 bit-for-bit equality — zero gain drift, zero rounding!
+        for (idx, (&actual, &expected)) in out.iter().zip(input.iter()).enumerate() {
+            assert_eq!(
+                actual.to_bits(),
+                expected.to_bits(),
+                "sample {idx} bit mismatch in bit-perfect F32 output"
+            );
+        }
+    }
+
+    #[test]
+    fn bit_perfect_render_preserves_exact_integer_pcm_across_i32_and_i16() {
+        let controls = SharedOutputControls::default();
+        controls.set_volume(0.1);
+        controls.set_loudness_gain(0.25);
+        controls.set_bit_perfect_unity(true);
+
+        // Test exact 16-bit PCM codepoints round-tripping through f32 -> i16 & i32.
+        let i16_codes: [i16; 8] = [-32768, -16384, -1024, 0, 512, 8192, 16384, 32767];
+        let f32_samples: Vec<f32> = i16_codes.iter().map(|&s| f32::from_sample(s)).collect();
+
+        let (mut prod16, mut cons16) = RingBuffer::<f32>::new(32);
+        let (mut prod32, mut cons32) = RingBuffer::<f32>::new(32);
+        for &s in &f32_samples {
+            prod16.push(s).unwrap();
+            prod32.push(s).unwrap();
+        }
+
+        let mut out16 = vec![0i16; f32_samples.len()];
+        let mut g16 = 0.1;
+        render_output_buffer(&mut out16, 2, &mut cons16, &controls, &mut g16);
+        assert_eq!(out16, i16_codes);
+
+        let mut out32 = vec![0i32; f32_samples.len()];
+        let mut g32 = 0.1;
+        render_output_buffer(&mut out32, 2, &mut cons32, &controls, &mut g32);
+        for (&actual, &expected_f32) in out32.iter().zip(f32_samples.iter()) {
+            assert_eq!(actual, i32::from_sample(expected_f32));
+        }
+    }
+
+    #[test]
+    fn non_bit_perfect_applies_volume_loudness_mute_pause_and_mono_downmix() {
+        let controls = SharedOutputControls::default();
+        controls.set_volume(0.5); // quadratic volume -> 0.25
+        controls.set_loudness_gain(0.8); // target gain -> 0.20
+        controls.set_bit_perfect_unity(false);
+
+        let (mut prod, mut cons) = RingBuffer::<f32>::new(64);
+        prod.push(0.8).unwrap();
+        prod.push(-0.4).unwrap();
+        prod.push(1.0).unwrap();
+        prod.push(0.5).unwrap();
+
+        // Paused emits silence and does NOT consume frames from ring buffer.
+        controls.set_paused(true);
+        let mut paused_out = vec![1.0_f32; 4];
+        let mut smooth = 0.20;
+        let consumed = render_output_buffer(&mut paused_out, 2, &mut cons, &controls, &mut smooth);
+        assert_eq!(consumed, 0);
+        assert!(paused_out.iter().all(|&s| s == 0.0));
+        assert!(smooth < 0.20, "pause ramps smooth_gain smoothly toward 0.0");
+
+        // Unpause at steady-state gain: stereo output scales by exact target gain (0.20).
+        controls.set_paused(false);
+        smooth = 0.20;
+        let mut stereo_out = vec![0.0_f32; 2];
+        let consumed = render_output_buffer(&mut stereo_out, 2, &mut cons, &controls, &mut smooth);
+        assert_eq!(consumed, 1);
+        assert!((stereo_out[0] - 0.16).abs() < 1e-4);
+        assert!((stereo_out[1] + 0.08).abs() < 1e-4);
+
+        // Mono endpoint downmixes (L + R) * 0.5!
+        let mut mono_out = vec![0.0_f32; 1];
+        let consumed = render_output_buffer(&mut mono_out, 1, &mut cons, &controls, &mut smooth);
+        assert_eq!(consumed, 1);
+        assert!((mono_out[0] - ((1.0 * 0.20 + 0.5 * 0.20) * 0.5)).abs() < 1e-4);
     }
 
     #[test]

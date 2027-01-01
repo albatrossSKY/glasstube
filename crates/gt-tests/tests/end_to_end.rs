@@ -2102,3 +2102,121 @@ async fn milestone23_multi_account_persistence_interrupted_save_and_logout_clean
     assert!(db.list_accounts().await.unwrap().is_empty());
     assert!(!temp_profile.exists());
 }
+
+#[tokio::test]
+async fn milestone24_bit_perfect_signal_path_and_offline_db_recovery_e2e() {
+    // 1. Backwards-compatible SignalPathInfo deserialization (old JSON missing M24 fields).
+    let legacy_json = r#"{
+        "source_label": "YouTube Music",
+        "codec": "Opus",
+        "sample_rate_hz": 48000,
+        "bit_depth": null,
+        "bitrate_kbps": 160,
+        "bit_perfect_intact": true
+    }"#;
+    let parsed: gt_core::SignalPathInfo =
+        serde_json::from_str(legacy_json).expect("legacy SignalPathInfo JSON must deserialize");
+    assert_eq!(parsed.sample_rate_hz, 48_000);
+    assert!(parsed.bit_perfect_intact);
+    assert_eq!(parsed.output_sample_rate_hz, None);
+    assert!(!parsed.resampling_active);
+
+    // 2. Verify Bit-Perfect evaluation across sample rates, DSP bypass, rate mismatch, and mono.
+    let intact = gt_output::evaluate_bit_perfect_status(
+        true,
+        true,
+        true,
+        96_000,
+        Some(96_000),
+        2,
+        "Reference DAC",
+    );
+    assert!(intact.intact);
+    assert!(intact.reason.contains("96.0 kHz"));
+    assert!(intact.reason.contains("Sound Lab bypassed"));
+
+    let mono_broken = gt_output::evaluate_bit_perfect_status(
+        true,
+        true,
+        false,
+        48_000,
+        Some(48_000),
+        1,
+        "Bluetooth HFP",
+    );
+    assert!(!mono_broken.intact);
+    assert!(mono_broken.reason.contains("mono"));
+
+    // 3. Combined Offline Library + SQLite corruption recovery E2E:
+    //    Write valid offline cache file + DB record -> hot backup -> corrupt primary SQLite DB ->
+    //    open_with_recovery -> audit_and_repair_cache verifies recovered entry against disk!
+    let temp_dir = std::env::temp_dir().join(format!(
+        "gt_m24_e2e_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let cache_dir = temp_dir.join("offline_cache");
+    std::fs::create_dir_all(&cache_dir).unwrap();
+    let source_db_path = temp_dir.join("source.db");
+    let db_path = temp_dir.join("glasstube.db");
+    let bak_path = temp_dir.join("glasstube.db.bak");
+
+    let (db, recovered) = gt_db::Database::open_with_recovery(&source_db_path)
+        .await
+        .expect("open db");
+    assert!(!recovered);
+
+    let audio_path = cache_dir.join("Tycho - Awake.webm");
+    let mut audio_bytes = vec![0x42u8; 8192];
+    audio_bytes[0..4].copy_from_slice(&[0x1A, 0x45, 0xDF, 0xA3]); // WebM EBML magic
+    std::fs::write(&audio_path, &audio_bytes).unwrap();
+
+    db.upsert_offline_entry(&gt_core::OfflineCacheEntry {
+        video_id: "vid_tycho_awake".into(),
+        title: "Awake".into(),
+        artist: "Tycho".into(),
+        file_path: audio_path.to_string_lossy().into_owned(),
+        codec: gt_core::AudioCodec::Opus,
+        sample_rate_hz: 48_000,
+        bitrate_bps: 160_000,
+        size_bytes: audio_bytes.len() as u64,
+        pinned: true,
+        last_accessed_at: String::new(),
+    })
+    .await
+    .unwrap();
+
+    db.backup_to(&bak_path).await.expect("create hot backup");
+    db.pool().close().await;
+    drop(db);
+
+    // Simulate power-loss corruption of primary DB + leftover `.part` download file.
+    std::fs::write(&db_path, vec![0xFFu8; 4096]).unwrap();
+    let stale_part = cache_dir.join(".interrupted.part");
+    std::fs::write(&stale_part, b"half-written-stream").unwrap();
+
+    let (recovered_db, was_recovered) = gt_db::Database::open_with_recovery(&db_path)
+        .await
+        .expect("auto-recover corrupted sqlite db");
+    assert!(was_recovered);
+    assert!(recovered_db.verify_integrity().await.unwrap().integrity_ok);
+
+    let mgr = gt_local::OfflineCacheManager::new(reqwest::Client::new(), cache_dir.clone(), 256);
+    let audit = mgr
+        .audit_and_repair_cache(&recovered_db)
+        .await
+        .expect("audit recovered offline library");
+    assert_eq!(audit.cleaned_part_files, 1);
+    assert_eq!(audit.verified_ok_entries, 1);
+    assert_eq!(audit.quarantined_corrupt_entries, 0);
+    assert!(!stale_part.exists());
+
+    let entries = recovered_db.list_offline_entries().await.unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].video_id, "vid_tycho_awake");
+    recovered_db.pool().close().await;
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}

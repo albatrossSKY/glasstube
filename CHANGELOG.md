@@ -2,6 +2,22 @@
 
 All notable changes to **GlassTube** are documented in this file.
 
+## [0.5.3] — 2027-01-01
+
+### Hardened (Milestone 24 — Bit-Perfect Verification & Offline Library Reliability)
+- **End-to-End Bit-Perfect Verification (`gt-core`, `gt-dsp`, `gt-output`, `gt-audio`)**:
+  - Extracted the live `cpal` callback loop into `gt_output::render_output_buffer<T>` and added mathematical IEEE-754 (`to_bits()`) and exact PCM (`i16`/`i32`) verification proofs across `44.1 / 48 / 88.2 / 96 / 192 kHz` through `ActiveTrack → StereoCubicResampler → DspChain (bypassed) → rtrb → render_output_buffer`.
+  - Fixed post-probe DAC sample-rate re-locking in `gt-audio/src/engine.rs` so when an opened container's true sample rate differs from pre-open metadata in Bit-Perfect mode, the hardware output re-locks automatically instead of silently resampling.
+  - Added live Signal Path verification (`output_sample_rate_hz`, `output_sample_format`, `output_channels`, `resampling_active`, `dsp_bypassed`) and mono-endpoint detection (`channels < 2` explicitly reports `Not intact — output device is mono (stereo downmix active)`).
+- **Offline Library & SQLite Corruption Recovery (`gt-local`, `gt-db`, `gt-app`)**:
+  - Hardened `OfflineCacheManager` with strict transfer-length checks and audio container magic-byte validation (`validate_audio_bytes` / `validate_audio_file`), rejecting truncated/interrupted downloads and HTML/JSON CDN error pages before touching SQLite and cleaning up `.part` files automatically.
+  - Added normalized `(artist, title)` duplicate detection (`normalize_offline_track_key`) and an automatic startup/on-demand `audit_and_repair_cache` self-healing sweep that purges leftover `.part` files, missing rows, corrupt files, and normalized duplicates.
+  - Added `Database::verify_integrity` (`PRAGMA integrity_check` + `PRAGMA foreign_key_check`), atomic `VACUUM INTO` hot backups (`backup_to`), and automatic startup corruption recovery (`Database::open_with_recovery`) that quarantines damaged SQLite files as `.corrupt.<epoch>` and restores transparently from `.bak`.
+- **CI & Release Workflow Reliability (`.github/workflows`)**:
+  - Consolidated macOS Apple Silicon (`arm64`) and Intel (`x64`) release packaging onto a single `macos-15` runner and pinned CI to `macos-14`, eliminating GitHub Actions macOS runner-pool queue contention and 15-minute cancellations.
+
+---
+
 ## [0.5.2] — 2027-01-01
 
 ### Hardened (Milestone 23 — Authentication Security & Multi-Account Persistence)

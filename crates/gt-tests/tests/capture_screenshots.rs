@@ -220,6 +220,7 @@ async fn generate_six_readme_screenshots() {
             bitrate_kbps: Some(256),
             bit_perfect_intact: false,
             source_label: "YouTube Music".into(),
+            ..Default::default()
         },
         ..Default::default()
     };
@@ -748,6 +749,7 @@ async fn capture_v02_feature_screenshots() {
             bitrate_kbps: Some(2840),
             bit_perfect_intact: false,
             source_label: "Local Hi-Res Match".into(),
+            ..Default::default()
         },
         ..Default::default()
     };
@@ -1124,6 +1126,7 @@ fn capture_v03_feature_screenshots() {
             bit_depth: None,
             bitrate_kbps: Some(160),
             bit_perfect_intact: false,
+            ..Default::default()
         },
         ab_loop_start_ms: None,
         ab_loop_end_ms: None,
@@ -1459,6 +1462,7 @@ async fn generate_v05_screenshots() {
             bit_depth: None,
             bitrate_kbps: Some(256),
             bit_perfect_intact: false,
+            ..Default::default()
         },
         ab_loop_start_ms: None,
         ab_loop_end_ms: None,

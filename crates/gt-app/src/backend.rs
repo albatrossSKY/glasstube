@@ -110,8 +110,22 @@ pub(crate) async fn run_backend_loop(cfg: BackendStartConfig) {
         waker,
     } = cfg;
 
-    let db = match Database::open(&paths.database_file()).await {
-        Ok(db) => Some(Arc::new(db)),
+    let db = match Database::open_with_recovery(&paths.database_file()).await {
+        Ok((db, recovered)) => {
+            if recovered {
+                warn!("SQLite database was automatically recovered from corruption on startup");
+                emit(
+                    &event_tx,
+                    &waker,
+                    AppEvent::Toast {
+                        message: "Database integrity issue repaired automatically on startup."
+                            .into(),
+                        is_error: false,
+                    },
+                );
+            }
+            Some(Arc::new(db))
+        }
         Err(err) => {
             error!("failed opening SQLite database: {err:#}");
             None
@@ -159,6 +173,7 @@ pub(crate) async fn run_backend_loop(cfg: BackendStartConfig) {
     )
     .expect("failed starting GlassTube playback controller");
     playback.load_startup_sound_lab().await;
+    playback.load_offline_cache();
     let eng_rx = channels.engine_rx;
     let mut radio_rx = channels.radio_rx;
     let mut enrich_rx = channels.enrich_rx;

@@ -1,7 +1,7 @@
 ; GlassTube — Windows Installer Script (Inno Setup 6+)
 
 #define MyAppName "GlassTube"
-#define MyAppVersion "0.5.2"
+#define MyAppVersion "0.5.3"
 #define MyAppPublisher "GlassTube Contributors"
 #define MyAppExeName "glasstube.exe"
 

@@ -22,7 +22,13 @@
 
 ---
 
-## What's New in v0.5.2
+## What's New in v0.5.3
+
+- **Bit-Perfect Signal Path Verification (`gt-output`, `gt-audio`, `gt-dsp`)**: Mathematically verified IEEE-754 bit-exact (`to_bits()`) and `i16`/`i32` PCM preservation across `44.1 / 48 / 88.2 / 96 / 192 kHz` with automatic post-probe DAC sample-rate re-locking, live Signal Path telemetry (`output_sample_rate_hz`, `output_sample_format`, `output_channels`, `resampling_active`, `dsp_bypassed`), and honest mono-downmix detection.
+- **Offline Library Self-Healing & SQLite Recovery (`gt-local`, `gt-db`, `gt-app`)**: Enforced transfer-completeness and audio container magic-byte validation to block interrupted downloads and HTML error pages, added normalized `(artist, title)` duplicate detection, wired automatic startup `.part`/corrupt-file cache auditing, and added `PRAGMA integrity_check` + atomic `VACUUM INTO` hot `.bak` snapshots with automatic corruption quarantine & recovery (`Database::open_with_recovery`).
+- **macOS CI/Release Reliability**: Consolidated macOS `arm64` + `x64` DMG builds onto a single `macos-15` release job and isolated CI onto `macos-14` to prevent runner-pool queue cancellations.
+
+## Highlights from v0.5.2
 
 - **Authentication Security & Crash-Safe Keyring (`gt-auth`, `gt-app`)**: Upgraded OS Keyring storage to **two-slot copy-on-write transactional chunking with SHA-256 verification** so interrupted saves never corrupt stored credentials; hardened `Set-Cookie` rotation/eviction and complete Sign Out scrubbing across keyring slots, WebView `auth_profile`, SQLite account caches, and stream resolver caches.
 - **Multi-Account Persistence Across Restarts (`gt-auth`, `gt-db`, `gt-app`)**: Preserved all personal & Brand Accounts across keyring compaction, single-account YouTube header refreshes, cookie rotations, and app restarts via non-destructive SQLite upserts and `merge_discovered_accounts`.

@@ -315,7 +315,12 @@ impl ActiveTrack {
         }
     }
 
-    fn signal_path(&self, bit_perfect_intact: bool) -> SignalPathInfo {
+    fn signal_path(
+        &self,
+        output: Option<&AudioOutput>,
+        dsp_bypassed: bool,
+        bit_perfect_intact: bool,
+    ) -> SignalPathInfo {
         let source_label = if self.stream.local_file_path.is_some() {
             self.stream.resolver_source.clone()
         } else {
@@ -328,6 +333,11 @@ impl ActiveTrack {
             bit_depth: self.stream.bit_depth,
             bitrate_kbps: Some(self.stream.bitrate_bps / 1000),
             bit_perfect_intact,
+            output_sample_rate_hz: output.map(|o| o.sample_rate_hz),
+            output_sample_format: output.map(|o| o.sample_format_label.clone()),
+            output_channels: output.map(|o| o.channels),
+            resampling_active: !self.resampler.is_passthrough(),
+            dsp_bypassed,
         }
     }
 }
@@ -426,6 +436,7 @@ fn run_audio_thread(
                         output.as_ref(),
                         &controls,
                         ab_loop,
+                        dsp.is_bypassed(),
                     );
                 }
 
@@ -437,6 +448,7 @@ fn run_audio_thread(
                         output.as_ref(),
                         &controls,
                         ab_loop,
+                        dsp.is_bypassed(),
                     );
                 }
 
@@ -492,6 +504,7 @@ fn run_audio_thread(
                         output.as_ref(),
                         &controls,
                         ab_loop,
+                        dsp.is_bypassed(),
                     );
                 }
 
@@ -547,6 +560,7 @@ fn run_audio_thread(
                                 output.as_ref(),
                                 &controls,
                                 ab_loop,
+                                dsp.is_bypassed(),
                             );
                         }
                         Err(err) => {
@@ -647,9 +661,16 @@ fn run_audio_thread(
                             source_label: "YouTube Music".into(),
                             codec: stream.codec.label().into(),
                             sample_rate_hz: stream.sample_rate_hz,
-                            bit_depth: None,
+                            bit_depth: stream.bit_depth,
                             bitrate_kbps: Some(stream.bitrate_bps / 1000),
                             bit_perfect_intact: intact,
+                            output_sample_rate_hz: output.as_ref().map(|o| o.sample_rate_hz),
+                            output_sample_format: output
+                                .as_ref()
+                                .map(|o| o.sample_format_label.clone()),
+                            output_channels: output.as_ref().map(|o| o.channels),
+                            resampling_active: stream.sample_rate_hz != out_sr,
+                            dsp_bypassed: dsp.is_bypassed(),
                         },
                         ab_loop_start_ms: None,
                         ab_loop_end_ms: None,
@@ -659,6 +680,47 @@ fn run_audio_thread(
                     let speed = resampler_speed_for(&eff, intact);
                     match ActiveTrack::open_stream(&http, &rt, stream, out_sr, speed) {
                         Ok(mut track) => {
+                            // If container probing revealed a different true sample rate than the
+                            // pre-open metadata (e.g. 44.1/96/192 kHz FLAC or AAC), re-lock the
+                            // DAC when Bit-Perfect is enabled so we never resample silently!
+                            let mut actual_out_sr = out_sr;
+                            let mut actual_intact = intact;
+                            if sound_lab.bit_perfect && track.source_sr != out_sr {
+                                if let Ok(relocked) = open_output_with_mode(
+                                    selected_device.as_deref(),
+                                    Some(track.source_sr),
+                                    true,
+                                    eff.has_active_dsp(),
+                                    Arc::clone(&controls),
+                                ) {
+                                    actual_out_sr = relocked.sample_rate_hz;
+                                    actual_intact = relocked.bit_perfect_status.intact
+                                        && actual_out_sr == track.source_sr;
+                                    controls.set_bit_perfect_unity(actual_intact);
+                                    dsp.set_sample_rate(actual_out_sr);
+                                    dsp.set_bypass(actual_intact);
+                                    time_pitch.set_sample_rate(actual_out_sr);
+                                    silence_skipper.set_sample_rate(actual_out_sr);
+                                    track.resampler =
+                                        StereoCubicResampler::new(track.source_sr, actual_out_sr);
+                                    track
+                                        .resampler
+                                        .set_speed(resampler_speed_for(&eff, actual_intact));
+                                    output = Some(relocked);
+                                } else {
+                                    actual_intact = false;
+                                    controls.set_bit_perfect_unity(false);
+                                    dsp.set_bypass(false);
+                                }
+                            } else if actual_intact
+                                && (track.source_sr != actual_out_sr
+                                    || !track.resampler.is_passthrough())
+                            {
+                                actual_intact = false;
+                                controls.set_bit_perfect_unity(false);
+                                dsp.set_bypass(false);
+                            }
+
                             if let Some(trim_start) = active_override
                                 .as_ref()
                                 .and_then(|o| o.trim_start_ms)
@@ -669,8 +731,8 @@ fn run_audio_thread(
                             info!(
                                 video_id = %track.stream.video_id,
                                 source_sr = track.source_sr,
-                                out_sr,
-                                bit_perfect = intact,
+                                out_sr = actual_out_sr,
+                                bit_perfect = actual_intact,
                                 "started streaming audio playback"
                             );
                             active = Some(track);
@@ -680,6 +742,7 @@ fn run_audio_thread(
                                 output.as_ref(),
                                 &controls,
                                 ab_loop,
+                                dsp.is_bypassed(),
                             );
                         }
                         Err(err) => {
@@ -726,6 +789,7 @@ fn run_audio_thread(
                         output.as_ref(),
                         &controls,
                         ab_loop,
+                        dsp.is_bypassed(),
                     );
                 }
 
@@ -737,6 +801,7 @@ fn run_audio_thread(
                         output.as_ref(),
                         &controls,
                         ab_loop,
+                        dsp.is_bypassed(),
                     );
                 }
 
@@ -753,7 +818,14 @@ fn run_audio_thread(
                     time_pitch.reset();
                     silence_skipper.reset();
                     controls.set_paused(true);
-                    emit_snapshot(&event_tx, None, output.as_ref(), &controls, ab_loop);
+                    emit_snapshot(
+                        &event_tx,
+                        None,
+                        output.as_ref(),
+                        &controls,
+                        ab_loop,
+                        dsp.is_bypassed(),
+                    );
                 }
 
                 EngineCommand::SeekMs(target_ms) => {
@@ -764,7 +836,14 @@ fn run_audio_thread(
                         dsp.reset_buffers();
                         time_pitch.reset();
                         silence_skipper.reset();
-                        emit_snapshot(&event_tx, Some(track), output.as_ref(), &controls, ab_loop);
+                        emit_snapshot(
+                            &event_tx,
+                            Some(track),
+                            output.as_ref(),
+                            &controls,
+                            ab_loop,
+                            dsp.is_bypassed(),
+                        );
                     }
                 }
             }
@@ -802,6 +881,7 @@ fn run_audio_thread(
                     output.as_ref(),
                     &controls,
                     ab_loop,
+                    dsp.is_bypassed(),
                 );
             }
             continue;
@@ -825,6 +905,7 @@ fn run_audio_thread(
                 output.as_ref(),
                 &controls,
                 ab_loop,
+                dsp.is_bypassed(),
             );
             continue;
         }
@@ -861,6 +942,7 @@ fn run_audio_thread(
                 output.as_ref(),
                 &controls,
                 ab_loop,
+                dsp.is_bypassed(),
             );
             continue;
         }
@@ -1008,6 +1090,7 @@ fn run_audio_thread(
                     output.as_ref(),
                     &controls,
                     ab_loop,
+                    dsp.is_bypassed(),
                 );
             }
             Err(err) => {
@@ -1022,7 +1105,14 @@ fn run_audio_thread(
                     played_ms,
                     gapless_swapped_to: None,
                 });
-                emit_snapshot(&event_tx, None, output.as_ref(), &controls, ab_loop);
+                emit_snapshot(
+                    &event_tx,
+                    None,
+                    output.as_ref(),
+                    &controls,
+                    ab_loop,
+                    dsp.is_bypassed(),
+                );
             }
         }
 
@@ -1034,6 +1124,7 @@ fn run_audio_thread(
                 output.as_ref(),
                 &controls,
                 ab_loop,
+                dsp.is_bypassed(),
             );
         }
     }
@@ -1063,8 +1154,9 @@ fn emit_snapshot(
     output: Option<&AudioOutput>,
     controls: &SharedOutputControls,
     ab_loop: (Option<u64>, Option<u64>),
+    dsp_bypassed: bool,
 ) {
-    let bp_status = output
+    let mut bp_status = output
         .map(|o| o.bit_perfect_status.clone())
         .unwrap_or_else(|| BitPerfectStatus {
             requested: false,
@@ -1073,25 +1165,47 @@ fn emit_snapshot(
         });
 
     let snapshot = match active {
-        Some(track) => PlaybackSnapshot {
-            status: if controls.is_paused() {
-                PlaybackStatus::Paused
-            } else {
-                PlaybackStatus::Playing
-            },
-            position_ms: track.position_ms,
-            duration_ms: track.duration_ms,
-            buffered_fraction: 1.0,
-            muted: controls.is_muted(),
-            loudness_db: track.stream.loudness_db,
-            output_device: output.map(|o| o.device_name.clone()),
-            resolver_source: Some(track.stream.resolver_source.clone()),
-            signal_path: track.signal_path(bp_status.intact),
-            bit_perfect_status: bp_status,
-            ab_loop_start_ms: ab_loop.0,
-            ab_loop_end_ms: ab_loop.1,
-            last_error: None,
-        },
+        Some(track) => {
+            // Live end-to-end verification: never claim Bit-Perfect intact if the actual probed
+            // container rate mismatches the hardware output rate, if resampling is active, or if
+            // the hardware endpoint is mono.
+            let verified_intact = bp_status.intact
+                && output.is_some_and(|o| o.sample_rate_hz == track.source_sr && o.channels >= 2)
+                && track.resampler.is_passthrough()
+                && dsp_bypassed
+                && controls.is_bit_perfect_unity();
+
+            if bp_status.intact && !verified_intact {
+                bp_status.intact = false;
+                if let Some(out) = output {
+                    bp_status.reason = format!(
+                        "Not intact — resampling active ({:.1} kHz → {:.1} kHz)",
+                        track.source_sr as f32 / 1000.0,
+                        out.sample_rate_hz as f32 / 1000.0
+                    );
+                }
+            }
+
+            PlaybackSnapshot {
+                status: if controls.is_paused() {
+                    PlaybackStatus::Paused
+                } else {
+                    PlaybackStatus::Playing
+                },
+                position_ms: track.position_ms,
+                duration_ms: track.duration_ms,
+                buffered_fraction: 1.0,
+                muted: controls.is_muted(),
+                loudness_db: track.stream.loudness_db,
+                output_device: output.map(|o| o.device_name.clone()),
+                resolver_source: Some(track.stream.resolver_source.clone()),
+                signal_path: track.signal_path(output, dsp_bypassed, verified_intact),
+                bit_perfect_status: bp_status,
+                ab_loop_start_ms: ab_loop.0,
+                ab_loop_end_ms: ab_loop.1,
+                last_error: None,
+            }
+        }
         None => PlaybackSnapshot {
             status: PlaybackStatus::Idle,
             position_ms: 0,
@@ -1102,7 +1216,13 @@ fn emit_snapshot(
             output_device: output.map(|o| o.device_name.clone()),
             resolver_source: None,
             bit_perfect_status: bp_status,
-            signal_path: SignalPathInfo::default(),
+            signal_path: SignalPathInfo {
+                output_sample_rate_hz: output.map(|o| o.sample_rate_hz),
+                output_sample_format: output.map(|o| o.sample_format_label.clone()),
+                output_channels: output.map(|o| o.channels),
+                dsp_bypassed,
+                ..SignalPathInfo::default()
+            },
             ab_loop_start_ms: None,
             ab_loop_end_ms: None,
             last_error: None,
@@ -1116,12 +1236,12 @@ mod tests {
     use std::io::Cursor;
 
     use gt_core::AudioCodec;
+    use rtrb::RingBuffer;
 
     use super::*;
 
-    fn make_synthetic_wav(num_frames: u32) -> Vec<u8> {
+    fn make_synthetic_wav_at_rate(sample_rate: u32, num_frames: u32) -> (Vec<u8>, Vec<i16>) {
         let channels: u16 = 2;
-        let sample_rate: u32 = 44_100;
         let bits_per_sample: u16 = 16;
         let data_bytes = num_frames * channels as u32 * (bits_per_sample as u32 / 8);
         let mut buf = Vec::with_capacity(44 + data_bytes as usize);
@@ -1140,37 +1260,46 @@ mod tests {
         buf.extend_from_slice(&bits_per_sample.to_le_bytes());
         buf.extend_from_slice(b"data");
         buf.extend_from_slice(&data_bytes.to_le_bytes());
+        let mut pcm = Vec::with_capacity((num_frames * 2) as usize);
         for i in 0..num_frames {
-            let s = ((2.0 * std::f32::consts::PI * 440.0 * i as f32 / sample_rate as f32).sin()
-                * 16000.0) as i16;
-            buf.extend_from_slice(&s.to_le_bytes());
-            buf.extend_from_slice(&s.to_le_bytes());
+            let l = ((2.0 * std::f32::consts::PI * 440.0 * i as f32 / sample_rate as f32).sin()
+                * 20_000.0) as i16;
+            let r = ((2.0 * std::f32::consts::PI * 660.0 * i as f32 / sample_rate as f32).cos()
+                * 18_000.0) as i16;
+            pcm.push(l);
+            pcm.push(r);
+            buf.extend_from_slice(&l.to_le_bytes());
+            buf.extend_from_slice(&r.to_le_bytes());
         }
-        buf
+        (buf, pcm)
     }
 
-    #[test]
-    fn decodes_and_resamples_synthetic_audio_stream_end_to_end() {
-        let wav = make_synthetic_wav(2205);
-        let stream = ResolvedStream {
-            video_id: "test_wav".into(),
+    fn make_synthetic_stream(sample_rate_hz: u32, len: usize) -> ResolvedStream {
+        ResolvedStream {
+            video_id: format!("test_wav_{sample_rate_hz}"),
             url: "memory://test.wav".into(),
             mime_type: "audio/wav".into(),
             codec: AudioCodec::Pcm,
             itag: 0,
-            bitrate_bps: 1_411_200,
-            sample_rate_hz: 44_100,
+            bitrate_bps: sample_rate_hz * 32,
+            sample_rate_hz,
             bit_depth: Some(16),
             channels: 2,
-            content_length: Some(wav.len() as u64),
+            content_length: Some(len as u64),
             duration_ms: Some(50),
             local_file_path: None,
-            loudness_db: Some(0.0),
+            loudness_db: Some(-6.5),
             expires_at_epoch: None,
             playback_tracking_url: None,
             watchtime_tracking_url: None,
             resolver_source: "synthetic".into(),
-        };
+        }
+    }
+
+    #[test]
+    fn decodes_and_resamples_synthetic_audio_stream_end_to_end() {
+        let (wav, _) = make_synthetic_wav_at_rate(44_100, 2205);
+        let stream = make_synthetic_stream(44_100, wav.len());
 
         let mut track = ActiveTrack::open_source(
             Box::new(Cursor::new(wav)),
@@ -1182,6 +1311,7 @@ mod tests {
         .expect("probe synthetic wav");
 
         assert_eq!(track.source_sr, 44_100);
+        assert!(!track.resampler.is_passthrough());
 
         let mut out = Vec::new();
         let mut sb = None;
@@ -1192,5 +1322,139 @@ mod tests {
         {}
 
         assert!(out.len() > 4500 && out.len() < 5100);
+    }
+
+    #[test]
+    fn proves_bit_perfect_exact_preservation_across_sample_rates_and_dsp_bypass() {
+        // Test every audiophile sample rate from Red Book 44.1 kHz up to Hi-Res 192 kHz.
+        for &sr in &[44_100u32, 48_000, 88_200, 96_000, 192_000] {
+            let (wav, expected_i16) = make_synthetic_wav_at_rate(sr, 512);
+            let stream = make_synthetic_stream(sr, wav.len());
+
+            let mut track = ActiveTrack::open_source(
+                Box::new(Cursor::new(wav)),
+                stream,
+                sr,
+                1.0,
+                Arc::new(AtomicBool::new(false)),
+            )
+            .expect("probe wav");
+            assert_eq!(track.source_sr, sr);
+            assert!(
+                track.resampler.is_passthrough(),
+                "expected 1:1 passthrough resampler at {sr} Hz"
+            );
+
+            // Configure aggressive Sound Lab DSP (EQ +12 dB, bass boost, reverb, crossfeed, vocal remover)
+            // alongside Bit-Perfect bypass and verify zero bit modification!
+            let mut sl = SoundLabState {
+                bit_perfect: true,
+                eq_enabled: true,
+                bass_boost_db: 9.0,
+                reverb_mix: 0.5,
+                crossfeed: 0.8,
+                vocal_remover: 0.9,
+                ..Default::default()
+            };
+            sl.graphic_10_gains = [12.0; 10];
+            let mut dsp = DspChain::new(sr, sl);
+            dsp.set_bypass(true);
+            assert!(dsp.is_bypassed());
+
+            let mut decoded_f32 = Vec::new();
+            let mut sb = None;
+            let mut scratch = Vec::new();
+            while track
+                .decode_next_resampled(&mut sb, &mut scratch, &mut decoded_f32)
+                .is_ok()
+            {}
+            assert_eq!(decoded_f32.len(), expected_i16.len());
+
+            let pre_dsp_bits: Vec<u32> = decoded_f32.iter().map(|s| s.to_bits()).collect();
+            dsp.process_interleaved(&mut decoded_f32);
+            let post_dsp_bits: Vec<u32> = decoded_f32.iter().map(|s| s.to_bits()).collect();
+            assert_eq!(
+                pre_dsp_bits, post_dsp_bits,
+                "DSP chain mutated samples while Bit-Perfect bypassed at {sr} Hz"
+            );
+
+            // Push through lock-free ring buffer and render through real output callback with
+            // low volume (25%), heavy loudness attenuation (0.4), and mute active — Bit-Perfect
+            // unity-gain must preserve every single IEEE-754 bit and exact i16 codepoint!
+            let controls = SharedOutputControls::default();
+            controls.set_volume(0.25);
+            controls.set_loudness_gain(0.4);
+            controls.set_muted(true);
+            controls.set_bit_perfect_unity(true);
+
+            let (mut prod_f32, mut cons_f32) = RingBuffer::<f32>::new(decoded_f32.len() + 64);
+            let (mut prod_i16, mut cons_i16) = RingBuffer::<f32>::new(decoded_f32.len() + 64);
+            for &s in &decoded_f32 {
+                prod_f32.push(s).unwrap();
+                prod_i16.push(s).unwrap();
+            }
+
+            let mut out_f32 = vec![0.0_f32; decoded_f32.len()];
+            let mut g1 = 0.1;
+            gt_output::render_output_buffer(&mut out_f32, 2, &mut cons_f32, &controls, &mut g1);
+            let out_bits: Vec<u32> = out_f32.iter().map(|s| s.to_bits()).collect();
+            assert_eq!(
+                out_bits, pre_dsp_bits,
+                "F32 output callback mutated bits at {sr} Hz"
+            );
+
+            let mut out_i16 = vec![0i16; expected_i16.len()];
+            let mut g2 = 0.1;
+            gt_output::render_output_buffer(&mut out_i16, 2, &mut cons_i16, &controls, &mut g2);
+            assert_eq!(
+                out_i16, expected_i16,
+                "I16 output callback did not reproduce exact PCM samples at {sr} Hz"
+            );
+        }
+    }
+
+    #[test]
+    fn proves_non_bit_perfect_engages_dsp_and_resampling_and_reports_signal_path() {
+        let (wav, _) = make_synthetic_wav_at_rate(44_100, 1024);
+        let stream = make_synthetic_stream(44_100, wav.len());
+
+        let mut track = ActiveTrack::open_source(
+            Box::new(Cursor::new(wav)),
+            stream,
+            48_000,
+            1.0,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .expect("probe wav");
+
+        let mut sl = SoundLabState {
+            bit_perfect: false,
+            eq_enabled: true,
+            bass_boost_db: 6.0,
+            ..Default::default()
+        };
+        sl.graphic_10_gains = [6.0; 10];
+        let mut dsp = DspChain::new(48_000, sl);
+        assert!(!dsp.is_bypassed());
+
+        let sp = track.signal_path(None, dsp.is_bypassed(), false);
+        assert!(sp.resampling_active);
+        assert!(!sp.dsp_bypassed);
+        assert!(!sp.bit_perfect_intact);
+
+        let mut decoded = Vec::new();
+        let mut sb = None;
+        let mut scratch = Vec::new();
+        while track
+            .decode_next_resampled(&mut sb, &mut scratch, &mut decoded)
+            .is_ok()
+        {}
+
+        let before = decoded.clone();
+        dsp.process_interleaved(&mut decoded);
+        assert_ne!(
+            before, decoded,
+            "DSP chain should actively process audio when Bit-Perfect is off"
+        );
     }
 }
