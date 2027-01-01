@@ -2,6 +2,19 @@
 
 All notable changes to **GlassTube** are documented in this file.
 
+## [0.5.1] — 2027-01-01
+
+### Hardened (Milestone 22 — Playback Reliability & Mature Casting HTTP Proxy)
+- **YouTube Playback Reliability (`gt-resolver`, `gt-audio`, `gt-app`)**:
+  - Expanded InnerTube player fallback chain to **6 resilient client profiles** (`IOS_PRODUCER` → `ANDROID_VR` → `TVHTML5_SIMPLY_EMBEDDED_PLAYER` → `ANDROID_MUSIC` → `IOS` → `WEB_REMIX`) with automatic `visitorData` capture/injection (`X-Goog-Visitor-Id`) and per-client adaptive cooldown tracking after repeated failures.
+  - Added `CompositeResolver::report_stream_failure` & `diagnostics_snapshot`, client-matched User-Agents + `googlevideo.com` `&range=` probing in `run_playback_health_check`, and automatic edge-rejection client switching.
+  - Added 3-attempt exponential backoff retries in `ChunkedHttpSource` for transient `408`/`429`/`5xx`/network hiccups while failing fast (`PermissionDenied`) on expired `403`/`410` URLs so `PlaybackController` transparently evicts the failed client and re-resolves from the next healthy client.
+- **Mature `hyper` 1.x Casting HTTP Proxy (`gt-cast`)**:
+  - Replaced the custom raw-TCP HTTP parser in `gt-cast/src/proxy.rs` with a mature **`hyper` 1.x** HTTP/1.1 streaming server.
+  - Implemented strict RFC 9110 `Range` support (`start-end`, open-ended `start-`, suffix `-N`, and `416 Range Not Satisfiable` with `Content-Range: bytes */total`), proper `HEAD` / `OPTIONS` / `405 Method Not Allowed`, constant-time capability token comparison, bounded concurrency (`503 Service Unavailable` under overload), Slowloris header-read timeouts, upstream/chunk idle timeouts (`504 Gateway Timeout`), and zero-buffering async file/remote streaming.
+
+---
+
 ## [0.5.0] — 2027-01-01
 
 ### Added

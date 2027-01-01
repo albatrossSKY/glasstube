@@ -14,6 +14,7 @@ use tracing::{info, warn};
 use crate::airplay::AirPlaySession;
 use crate::chromecast::{CastLoadRequest, ChromecastSession};
 use crate::dlna::DlnaSession;
+pub use crate::proxy::{ByteRangeOutcome, ProxyConfig, ProxyDiagnostics, parse_byte_range};
 use crate::proxy::{CastMediaProxy, ProxyAudioSource, detect_lan_ipv4};
 
 enum ActiveCastBackend {
@@ -61,6 +62,10 @@ impl CastManager {
 
     pub fn is_connected(&self) -> bool {
         self.active_device.is_some() && self.backend.is_some()
+    }
+
+    pub fn proxy_diagnostics(&self) -> Option<ProxyDiagnostics> {
+        self.proxy.as_ref().map(CastMediaProxy::diagnostics)
     }
 
     /// Scans the local Wi-Fi network concurrently via mDNS (`_googlecast`, `_raop`, `_airplay`)

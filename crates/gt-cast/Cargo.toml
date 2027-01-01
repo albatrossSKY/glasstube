@@ -8,7 +8,13 @@ license.workspace = true
 [dependencies]
 anyhow.workspace = true
 base64 = "0.22"
+bytes = "1"
+futures-util.workspace = true
 gt-core.workspace = true
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 parking_lot.workspace = true
 rand.workspace = true
 reqwest.workspace = true
@@ -19,5 +25,6 @@ socket2 = "0.6"
 symphonia.workspace = true
 tokio.workspace = true
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+tokio-util = { version = "0.7", features = ["io"] }
 tracing.workspace = true
 url.workspace = true

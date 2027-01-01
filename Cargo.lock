@@ -2112,7 +2112,7 @@ dependencies = [
 
 [[package]]
 name = "gt-app"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2150,7 +2150,7 @@ dependencies = [
 
 [[package]]
 name = "gt-artwork"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "gt-core",
@@ -2164,7 +2164,7 @@ dependencies = [
 
 [[package]]
 name = "gt-audio"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "gt-core",
@@ -2181,7 +2181,7 @@ dependencies = [
 
 [[package]]
 name = "gt-auth"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2202,11 +2202,17 @@ dependencies = [
 
 [[package]]
 name = "gt-cast"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "bytes",
+ "futures-util",
  "gt-core",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "parking_lot",
  "rand 0.8.8",
  "reqwest",
@@ -2217,13 +2223,14 @@ dependencies = [
  "symphonia",
  "tokio",
  "tokio-rustls",
+ "tokio-util",
  "tracing",
  "url",
 ]
 
 [[package]]
 name = "gt-config"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "directories",
@@ -2236,7 +2243,7 @@ dependencies = [
 
 [[package]]
 name = "gt-core"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "chrono",
  "serde",
@@ -2245,7 +2252,7 @@ dependencies = [
 
 [[package]]
 name = "gt-db"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2259,7 +2266,7 @@ dependencies = [
 
 [[package]]
 name = "gt-dsp"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "gt-core",
  "rustfft",
@@ -2268,7 +2275,7 @@ dependencies = [
 
 [[package]]
 name = "gt-innertube"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "gt-auth",
@@ -2284,7 +2291,7 @@ dependencies = [
 
 [[package]]
 name = "gt-integrations"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2305,7 +2312,7 @@ dependencies = [
 
 [[package]]
 name = "gt-local"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "gt-core",
@@ -2319,7 +2326,7 @@ dependencies = [
 
 [[package]]
 name = "gt-lyrics"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "gt-core",
@@ -2334,7 +2341,7 @@ dependencies = [
 
 [[package]]
 name = "gt-output"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "cpal",
  "gt-core",
@@ -2345,7 +2352,7 @@ dependencies = [
 
 [[package]]
 name = "gt-platform"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "gt-core",
@@ -2359,7 +2366,7 @@ dependencies = [
 
 [[package]]
 name = "gt-resolver"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2377,7 +2384,7 @@ dependencies = [
 
 [[package]]
 name = "gt-tests"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "gt-artwork",
  "gt-audio",
@@ -2405,7 +2412,7 @@ dependencies = [
 
 [[package]]
 name = "gt-ui"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "chrono",
  "gt-config",
@@ -2422,7 +2429,7 @@ dependencies = [
 
 [[package]]
 name = "gt-video"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "gt-core",
@@ -2435,7 +2442,7 @@ dependencies = [
 
 [[package]]
 name = "gt-visualizer"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "bytemuck",
  "gt-core",
@@ -2657,6 +2664,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6dbf3de79e51f3d586ab4cb9d5c3e2c14aa28ed23d180cf89b4df0454a69cc87"
 
 [[package]]
+name = "httpdate"
+version = "1.0.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "df3b46402a9d5adb4c86a0cf463f42e19994e3ee891101b1841f30a545cb49a9"
+
+[[package]]
 name = "hybrid-array"
 version = "0.4.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2677,6 +2690,7 @@ dependencies = [
  "http",
  "http-body",
  "httparse",
+ "httpdate",
  "itoa",
  "pin-project-lite",
  "smallvec",

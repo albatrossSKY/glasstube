@@ -77,6 +77,8 @@ pub struct PlaybackController {
     /// Per-pair automatic transition plan `(from_queue_id, to_queue_id) -> (AutoMixMode, seconds)`
     /// populated by Advanced Playlist Intelligence.
     planned_transitions: HashMap<(u64, u64), (AutoMixMode, u8)>,
+    /// Tracks whether the active video already received an automatic 403/410 fallback re-resolution.
+    retried_edge_video_id: Option<String>,
     last_resume_save: Instant,
     media_mode: MediaMode,
     preferred_video_height: Option<u32>,
@@ -165,6 +167,7 @@ impl PlaybackController {
             auto_switch_device_eq: true,
             sound_lab: initial_sound_lab,
             planned_transitions: HashMap::new(),
+            retried_edge_video_id: None,
             last_resume_save: Instant::now(),
             media_mode: MediaMode::Audio,
             preferred_video_height: Some(720),
@@ -1624,6 +1627,38 @@ impl PlaybackController {
                 }
             }
             EngineEvent::Error(msg) => {
+                // Automatic 403/410 stream-edge recovery: mark the failing InnerTube client degraded,
+                // evict cached URL, and transparently retry once via the next fallback client!
+                let is_edge_rejection = msg.contains("HTTP 403")
+                    || msg.contains("403 Forbidden")
+                    || msg.contains("HTTP 410")
+                    || msg.contains("410 Gone");
+                if is_edge_rejection
+                    && let Some(cur_vid) = self
+                        .queue
+                        .current_item()
+                        .and_then(|q| q.item.video_id.clone())
+                    && !cur_vid.starts_with("local:")
+                    && self.retried_edge_video_id.as_deref() != Some(cur_vid.as_str())
+                {
+                    let failed_source = self
+                        .last_snapshot
+                        .resolver_source
+                        .as_deref()
+                        .unwrap_or("InnerTube/IOS_PRODUCER");
+                    warn!(
+                        video_id = %cur_vid,
+                        source = failed_source,
+                        error = %msg,
+                        "stream edge rejected playback; switching to next fallback client and retrying"
+                    );
+                    self.retried_edge_video_id = Some(cur_vid.clone());
+                    self.resolver
+                        .report_stream_failure(&cur_vid, failed_source, &msg);
+                    self.start_current_track(session);
+                    return;
+                }
+
                 self.last_snapshot.last_error = Some(msg.clone());
                 self.emit(AppEvent::PlaybackUpdated(self.last_snapshot.clone()));
                 self.emit(AppEvent::Toast {
@@ -1641,6 +1676,9 @@ impl PlaybackController {
         let Some(video_id) = cur.item.video_id.clone() else {
             return;
         };
+        if self.retried_edge_video_id.as_deref() != Some(video_id.as_str()) {
+            self.retried_edge_video_id = None;
+        }
 
         self.video_session = None;
         self.current_lyrics = None;

@@ -3,11 +3,14 @@ pub mod player;
 pub mod ytdlp;
 
 use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use chrono::Utc;
 use gt_core::{AudioQuality, AuthSession, ResolvedStream};
 use parking_lot::RwLock;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tracing::{debug, warn};
 
@@ -15,7 +18,7 @@ pub use health::{
     DEFAULT_HEALTH_PROBE_VIDEOS, classify_playback_error, format_anonymized_diagnostics,
     looks_like_audio_container, run_playback_health_check,
 };
-pub use player::InnerTubePlayerResolver;
+pub use player::{ClientHealthSnapshot, InnerTubePlayerResolver, matching_user_agent};
 pub use ytdlp::YtDlpFallbackResolver;
 
 #[derive(Debug, Error)]
@@ -33,6 +36,16 @@ pub enum ResolverError {
     FallbackFailed(String),
 }
 
+/// Aggregated resolver health & cache telemetry for diagnostics dashboards.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolverDiagnosticsSnapshot {
+    pub cached_entries: usize,
+    pub cache_hits: u64,
+    pub cache_misses: u64,
+    pub visitor_data_present: bool,
+    pub clients: Vec<ClientHealthSnapshot>,
+}
+
 /// Pluggable trait for resolving a YouTube Music `video_id` into a direct playable `ResolvedStream`.
 #[async_trait]
 pub trait StreamResolver: Send + Sync {
@@ -48,21 +61,37 @@ pub trait StreamResolver: Send + Sync {
 
 /// Resilient composite resolver with an expiry-aware cache:
 /// 1. Checks cached stream URL (evicting automatically if within 5 minutes of expiry).
-/// 2. Tries pure-Rust multi-client InnerTube `/player` (`ANDROID_VR` → `IOS` → `WEB_REMIX`).
+/// 2. Tries pure-Rust multi-client InnerTube `/player`
+///    (`IOS_PRODUCER` → `ANDROID_VR` → `TV_EMBED` → `ANDROID_MUSIC` → `IOS` → `WEB_REMIX`)
+///    with `visitorData` caching and adaptive per-client cooldowns.
 /// 3. Falls back to `yt-dlp` if installed on `PATH` when YouTube enforces a new cipher/PO-Token challenge.
 pub struct CompositeResolver {
-    providers: Vec<Box<dyn StreamResolver>>,
+    innertube: Arc<InnerTubePlayerResolver>,
+    fallbacks: Vec<Box<dyn StreamResolver>>,
     cache: RwLock<HashMap<(String, AudioQuality), ResolvedStream>>,
+    cache_hits: AtomicU64,
+    cache_misses: AtomicU64,
 }
 
 impl CompositeResolver {
     pub fn new(http: reqwest::Client) -> Self {
         Self {
-            providers: vec![
-                Box::new(InnerTubePlayerResolver::new(http)),
-                Box::new(YtDlpFallbackResolver),
-            ],
+            innertube: Arc::new(InnerTubePlayerResolver::new(http)),
+            fallbacks: vec![Box::new(YtDlpFallbackResolver)],
             cache: RwLock::new(HashMap::new()),
+            cache_hits: AtomicU64::new(0),
+            cache_misses: AtomicU64::new(0),
+        }
+    }
+
+    /// Creates a composite resolver using a custom `InnerTubePlayerResolver` (e.g. mock HTTP tests).
+    pub fn with_innertube(innertube: InnerTubePlayerResolver) -> Self {
+        Self {
+            innertube: Arc::new(innertube),
+            fallbacks: vec![Box::new(YtDlpFallbackResolver)],
+            cache: RwLock::new(HashMap::new()),
+            cache_hits: AtomicU64::new(0),
+            cache_misses: AtomicU64::new(0),
         }
     }
 
@@ -81,16 +110,44 @@ impl CompositeResolver {
             && let Some(cached) = self.cache.read().get(&key).cloned()
             && !cached.is_near_expiry(now)
         {
+            self.cache_hits.fetch_add(1, Ordering::Relaxed);
             debug!(video_id, source = %cached.resolver_source, "using cached stream URL");
             return Ok(cached);
         }
 
-        let mut primary_err: Option<ResolverError> = None;
-        let mut last_err = ResolverError::NoPlayableFormat {
-            video_id: video_id.to_string(),
+        self.cache_misses.fetch_add(1, Ordering::Relaxed);
+
+        let primary_err = match self
+            .innertube
+            .resolve_audio(video_id, quality, session)
+            .await
+        {
+            Ok(stream) => {
+                debug!(
+                    video_id,
+                    provider = self.innertube.name(),
+                    source = %stream.resolver_source,
+                    codec = ?stream.codec,
+                    itag = stream.itag,
+                    bitrate = stream.bitrate_bps,
+                    "resolved playable audio stream"
+                );
+                self.cache.write().insert(key, stream.clone());
+                return Ok(stream);
+            }
+            Err(err) => {
+                warn!(
+                    video_id,
+                    provider = self.innertube.name(),
+                    error = %err,
+                    "primary stream resolver failed; trying fallbacks"
+                );
+                err
+            }
         };
 
-        for provider in &self.providers {
+        let mut last_fallback_err: Option<ResolverError> = None;
+        for provider in &self.fallbacks {
             match provider.resolve_audio(video_id, quality, session).await {
                 Ok(stream) => {
                     debug!(
@@ -99,7 +156,7 @@ impl CompositeResolver {
                         codec = ?stream.codec,
                         itag = stream.itag,
                         bitrate = stream.bitrate_bps,
-                        "resolved playable audio stream"
+                        "resolved playable audio stream via fallback"
                     );
                     self.cache.write().insert(key, stream.clone());
                     return Ok(stream);
@@ -109,30 +166,45 @@ impl CompositeResolver {
                         video_id,
                         provider = provider.name(),
                         error = %err,
-                        "stream resolver strategy failed; trying next fallback"
+                        "fallback stream resolver failed"
                     );
-                    if primary_err.is_none() {
-                        primary_err = Some(err);
-                    } else {
-                        last_err = err;
-                    }
+                    last_fallback_err = Some(err);
                 }
             }
         }
 
         // Preserve the real primary InnerTube error whenever fallback failed solely because
         // `yt-dlp` is not installed on PATH, so diagnostics report the true YouTube response.
-        if let Some(first) = primary_err {
-            if matches!(&last_err, ResolverError::FallbackFailed(msg) if msg.contains("not available on PATH"))
+        if let Some(fb) = last_fallback_err {
+            if matches!(&fb, ResolverError::FallbackFailed(msg) if msg.contains("not available on PATH"))
             {
-                return Err(first);
+                return Err(primary_err);
             }
             return Err(ResolverError::Unplayable(format!(
-                "{first} (fallback also failed: {last_err})"
+                "{primary_err} (fallback also failed: {fb})"
             )));
         }
 
-        Err(last_err)
+        Err(primary_err)
+    }
+
+    /// Invalidates cached URLs for `video_id` and places `resolver_source` in cooldown so an
+    /// immediate retry switches to the next healthy InnerTube client profile.
+    pub fn report_stream_failure(&self, video_id: &str, resolver_source: &str, reason: &str) {
+        self.invalidate(video_id);
+        self.innertube
+            .record_stream_edge_failure(resolver_source, reason);
+    }
+
+    /// Returns a snapshot of resolver cache & per-client health metrics.
+    pub fn diagnostics_snapshot(&self) -> ResolverDiagnosticsSnapshot {
+        ResolverDiagnosticsSnapshot {
+            cached_entries: self.cache.read().len(),
+            cache_hits: self.cache_hits.load(Ordering::Relaxed),
+            cache_misses: self.cache_misses.load(Ordering::Relaxed),
+            visitor_data_present: self.innertube.cached_visitor_data().is_some(),
+            clients: self.innertube.client_health_snapshots(),
+        }
     }
 
     /// Invalidates any cached URLs (e.g., on account switch or 403 retry).

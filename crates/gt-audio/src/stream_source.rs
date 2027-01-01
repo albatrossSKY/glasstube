@@ -87,46 +87,93 @@ impl ChunkedHttpSource {
         let url = self.url.clone();
         let ua = matching_user_agent(&url);
         let use_query_range = url.contains("googlevideo.com");
+        let cancelled = Arc::clone(&self.cancelled);
 
         let (bytes, discovered_total) = self.rt.block_on(async move {
-            let req = if use_query_range {
-                let sep = if url.contains('?') { '&' } else { '?' };
-                let ranged_url = format!("{url}{sep}range={start}-{end}");
-                http.get(&ranged_url).header(USER_AGENT, ua)
-            } else {
-                let range_header = format!("bytes={start}-{end}");
-                http.get(&url)
-                    .header(RANGE, range_header)
-                    .header(USER_AGENT, ua)
-            };
+            const MAX_ATTEMPTS: usize = 3;
+            let backoffs = [150u64, 400, 0];
+            let mut last_err: Option<io::Error> = None;
 
-            let resp = req
-                .timeout(std::time::Duration::from_secs(15))
-                .send()
-                .await
-                .map_err(io::Error::other)?;
+            for (attempt, &backoff_ms) in backoffs.iter().enumerate() {
+                if cancelled.load(Ordering::Relaxed) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "stream cancelled",
+                    ));
+                }
 
-            let status = resp.status();
-            if !status.is_success() && status.as_u16() != 206 {
-                return Err(io::Error::other(format!(
-                    "HTTP {status} fetching audio chunk bytes={start}-{end}"
-                )));
+                let req = if use_query_range {
+                    let sep = if url.contains('?') { '&' } else { '?' };
+                    let ranged_url = format!("{url}{sep}range={start}-{end}");
+                    http.get(&ranged_url).header(USER_AGENT, ua)
+                } else {
+                    let range_header = format!("bytes={start}-{end}");
+                    http.get(&url)
+                        .header(RANGE, range_header)
+                        .header(USER_AGENT, ua)
+                };
+
+                let resp = match req.timeout(std::time::Duration::from_secs(15)).send().await {
+                    Ok(r) => r,
+                    Err(err) => {
+                        last_err = Some(io::Error::other(err));
+                        if attempt + 1 < MAX_ATTEMPTS {
+                            tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
+                            continue;
+                        }
+                        break;
+                    }
+                };
+
+                let status = resp.status();
+                let code = status.as_u16();
+                if code == 403 || code == 410 {
+                    // Fail fast on expired or rejected stream URL so the playback controller
+                    // can immediately invalidate cache and switch to the next fallback client.
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!("HTTP {status} fetching audio chunk bytes={start}-{end}"),
+                    ));
+                }
+                if !status.is_success() && code != 206 {
+                    let retryable = matches!(code, 408 | 429 | 500 | 502 | 503 | 504);
+                    last_err = Some(io::Error::other(format!(
+                        "HTTP {status} fetching audio chunk bytes={start}-{end}"
+                    )));
+                    if retryable && attempt + 1 < MAX_ATTEMPTS {
+                        tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
+                        continue;
+                    }
+                    break;
+                }
+
+                let discovered = resp
+                    .headers()
+                    .get(reqwest::header::CONTENT_RANGE)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.rsplit('/').next())
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .or_else(|| {
+                        (!use_query_range && code == 200)
+                            .then(|| resp.content_length())
+                            .flatten()
+                    });
+
+                match resp.bytes().await {
+                    Ok(data) => return Ok::<_, io::Error>((data.to_vec(), discovered)),
+                    Err(err) => {
+                        last_err = Some(io::Error::other(err));
+                        if attempt + 1 < MAX_ATTEMPTS {
+                            tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
+                            continue;
+                        }
+                    }
+                }
             }
 
-            let discovered = resp
-                .headers()
-                .get(reqwest::header::CONTENT_RANGE)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.rsplit('/').next())
-                .and_then(|s| s.parse::<u64>().ok())
-                .or_else(|| {
-                    (!use_query_range && status.as_u16() == 200)
-                        .then(|| resp.content_length())
-                        .flatten()
-                });
-
-            let data = resp.bytes().await.map_err(io::Error::other)?.to_vec();
-            Ok::<_, io::Error>((data, discovered))
+            Err(last_err.unwrap_or_else(|| {
+                io::Error::other(format!("failed fetching audio chunk bytes={start}-{end}"))
+            }))
         })?;
 
         if self.total_len.is_none()
@@ -218,9 +265,107 @@ fn matching_user_agent(url: &str) -> &'static str {
         "com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
     } else if url.contains("c=ANDROID_VR") {
         "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
+    } else if url.contains("c=ANDROID_MUSIC") {
+        "com.google.android.apps.youtube.music/7.27.52 (Linux; U; Android 14; Pixel 8 Pro Build/AP2A.240805.005) gzip"
+    } else if url.contains("c=TVHTML5_SIMPLY_EMBEDDED_PLAYER") {
+        "Mozilla/5.0 (SMART-TV; Linux; Tizen 6.5) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 TV Safari/537.36"
     } else if url.contains("c=IOS") {
         "com.google.ios.youtube/21.26.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
     } else {
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicUsize;
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use super::*;
+
+    #[test]
+    fn chunked_source_retries_transient_503_and_fails_fast_on_403() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let (retry_url, fail_url, hits) = rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let hits = Arc::new(AtomicUsize::new(0));
+            let hits_bg = Arc::clone(&hits);
+
+            tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let hits_c = Arc::clone(&hits_bg);
+                    tokio::spawn(async move {
+                        let mut buf = vec![0u8; 2048];
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let path = req
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("/");
+                        if path.contains("forbidden") {
+                            let _ = sock
+                                .write_all(
+                                    b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                )
+                                .await;
+                            return;
+                        }
+                        let attempt = hits_c.fetch_add(1, Ordering::SeqCst);
+                        if attempt == 0 {
+                            let _ = sock
+                                .write_all(
+                                    b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                )
+                                .await;
+                        } else {
+                            let payload = b"HELLO_AUDIO_CHUNK";
+                            let resp = format!(
+                                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-16/17\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                payload.len()
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                            let _ = sock.write_all(payload).await;
+                        }
+                    });
+                }
+            });
+
+            (
+                format!("http://{addr}/flaky"),
+                format!("http://{addr}/forbidden"),
+                hits,
+            )
+        });
+
+        let http = reqwest::Client::new();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut src = ChunkedHttpSource::open(
+            http.clone(),
+            rt.handle().clone(),
+            retry_url,
+            None,
+            cancel.clone(),
+        )
+        .expect("should recover after initial 503");
+        let mut out = [0u8; 17];
+        src.read_exact(&mut out).unwrap();
+        assert_eq!(&out, b"HELLO_AUDIO_CHUNK");
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+        let err = ChunkedHttpSource::open(http, rt.handle().clone(), fail_url, None, cancel)
+            .err()
+            .expect("403 must fail fast");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
     }
 }

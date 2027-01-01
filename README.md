@@ -22,7 +22,12 @@
 
 ---
 
-## What's New in v0.5.0
+## What's New in v0.5.1
+
+- **Hardened YouTube Playback Reliability (`gt-resolver`, `gt-audio`, `gt-app`)**: Expanded to a **6-client InnerTube fallback chain** (`IOS_PRODUCER`, `ANDROID_VR`, `TV_EMBED`, `ANDROID_MUSIC`, `IOS`, `WEB_REMIX`) with automatic `visitorData` caching, per-client adaptive cooldowns, transient chunk retry/backoff (`429`/`5xx`), and transparent mid-stream `403`/`410` client-switching recovery.
+- **Mature `hyper` 1.x Casting HTTP Proxy (`gt-cast`)**: Replaced the hand-rolled TCP HTTP parser with a production `hyper` 1.x HTTP/1.1 streaming server featuring strict RFC 9110 `Range` handling (`206`, suffix/open-ended ranges, `416 Range Not Satisfiable`), Slowloris header & upstream idle timeouts, bounded connection concurrency (`503` overload protection), and constant-time stream-token validation.
+
+## Highlights from v0.5.0
 
 - **Advanced Playlist Intelligence Studio (Auto-DJ Evolved)**:
   - **5 Playlist Energy Curves**: Shape your queue along *Peak Arc*, *Warm-Up Ramp*, *Chill Cooldown*, *Rollercoaster*, or *Steady Flow*.
@@ -247,14 +252,14 @@ cargo build --release --locked -p gt-app
 | `gt-auth` | `SAPISIDHASH` signer, cookie parser/rotator, chunked OS Keyring store & persistent app-scoped native WebView sign-in |
 | `gt-innertube` | `WEB_REMIX` InnerTube API client, Spotify/Apple Music/CSV Playlist Importer, Artist Release Radar, Similar Artists & Genre Discovery |
 | `gt-artwork` | Async CDN-upgrading artwork fetcher/resizer with SHA-256 disk cache & vibrant palette extractor |
-| `gt-resolver` | Expiry-aware multi-client stream resolver (`IOS_PRODUCER` → `IOS` → `ANDROID_VR` → `WEB_REMIX` + `yt-dlp` fallback) & live Playback Health probe |
+| `gt-resolver` | Expiry-aware 6-client stream resolver (`IOS_PRODUCER` → `ANDROID_VR` → `TV_EMBED` → `ANDROID_MUSIC` → `IOS` → `WEB_REMIX` + `yt-dlp` fallback), `visitorData` caching, per-client adaptive cooldowns & live Playback Health probe |
 | `gt-dsp` | Click-free Biquad EQ, AutoEq/APO import/export, WSOLA Time-Stretch & Pitch Shifter, Podcast Skip Silence, Freeverb, Vocal Remover, BPM/Camelot Key analyzer & **Advanced Playlist Intelligence** optimizer |
 | `gt-output` | `cpal` audio device enumeration, multi-format WASAPI/CoreAudio/ALSA fallback, wait-free `rtrb` ring buffer & Bit-Perfect rate locking |
-| `gt-audio` | Chunked HTTP range streamer, Symphonia decoder, cubic resampler, gapless engine, per-track automatic AutoMix transitions, A–B loop & 64-band FFT/beat/BPM analyzer |
+| `gt-audio` | Chunked HTTP range streamer with retry/backoff & 403/410 recovery, Symphonia decoder, cubic resampler, gapless engine, per-track automatic AutoMix transitions, A–B loop & 64-band FFT/beat/BPM analyzer |
 | `gt-lyrics` | Synced/Enhanced LRC parser, Japanese/Korean romanizer, LRCLIB/YTM waterfall, SponsorBlock & chapters |
 | `gt-video` | Video stream variant selector & A/V clock-synced `ffmpeg` frame pipeline |
 | `gt-local` | `lofty` Hi-Res scanner, Smart Hybrid FLAC matcher, ranged offline downloader, pure-Rust DASH fMP4 → fast-start `M4A` remuxer/tagger & M3U/CSV/dedup tools |
-| `gt-cast` | Pure-Rust mDNS/SSDP discovery, local LAN HTTP audio proxy & **Chromecast / DLNA / AirPlay 1** casting controllers |
+| `gt-cast` | Pure-Rust mDNS/SSDP discovery, hardened **`hyper` 1.x** LAN HTTP streaming proxy (RFC 9110 `Range`/`416`, timeouts & concurrency limits) & **Chromecast / DLNA / AirPlay 1** casting controllers |
 | `gt-platform` | Frameless Windows glass chrome & mouse back/forward hook, official app icon assets, file-manager reveal/open, cross-platform System Tray (`tray-icon` + `ksni`), `souvlaki` OS media controls, deep links & single-instance IPC |
 | `gt-integrations` | Local WebSocket `ControlBus`, PIN-hardened Phone LAN Web Remote + QR code generator, OBS Streamer Overlay server, Discord RPC IPC, Last.fm/ListenBrainz/Maloja scrobbler, Jam Rooms & GitHub updater |
 | `gt-visualizer` | `wgpu` WGSL ping-pong feedback Generative Graphic Visualizer engine (10 presets + GPU thumbnail generator + multi-threaded CPU fallback) |
