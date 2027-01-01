@@ -2,6 +2,16 @@
 
 All notable changes to **GlassTube** are documented in this file.
 
+## [0.3.5] — 2027-01-01
+
+### Fixed
+- **Universally playable offline `.m4a` files with proper names & embedded tags (`gt-local`, `gt-app`)**:
+  - Added a pure-Rust lossless DASH fMP4 (`ftypdash` + `moof`/`mdat`) -> standard fast-start `M4A ` (`ftypM4A ` + `stts`/`stsc`/`stsz`/`stco` + single `mdat`) remuxer (`mp4_remux.rs`) so downloaded `.m4a` tracks play natively in Windows Media Player, macOS Finder/Music, VLC, phones, and car stereos with zero re-encoding.
+  - Embedded standard MP4/iTunes metadata tags (`©nam` Title, `©ART` Artist, `aART` Album Artist, `©alb` Album, `©too` GlassTube, and `covr` album cover art) readable by Windows Explorer, Finder, and external players.
+  - Named saved files cleanly as `Artist - Title.m4a` (parsing clean Artist/Album from YouTube Music subtitles and sanitizing illegal characters) instead of raw video IDs, and added automatic in-place upgrade of previously cached `<video_id>.m4a` / `ftypdash` files.
+
+---
+
 ## [0.3.4] — 2027-01-01
 
 ### Improved

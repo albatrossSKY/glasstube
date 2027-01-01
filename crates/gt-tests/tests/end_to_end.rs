@@ -1602,7 +1602,14 @@ async fn live_offline_download_probe() {
     let db = gt_db::Database::open_in_memory().await.unwrap();
     let mgr = gt_local::OfflineCacheManager::new(http, temp_dir.clone(), 256);
     let entry = mgr
-        .cache_stream(&db, &stream, "Live Probe Track", "Artist", true)
+        .cache_stream_with_artwork(
+            &db,
+            &stream,
+            "Never Gonna Give You Up",
+            "Rick Astley · Whenever You Need Somebody · 3:33",
+            Some("https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg"),
+            true,
+        )
         .await
         .expect("live chunked offline download should succeed");
     println!(
@@ -1610,5 +1617,51 @@ async fn live_offline_download_probe() {
         entry.size_bytes, entry.file_path
     );
     assert!(entry.size_bytes > 500_000);
+    assert!(
+        entry
+            .file_path
+            .ends_with("Rick Astley - Never Gonna Give You Up.m4a")
+            || entry
+                .file_path
+                .ends_with("Rick Astley - Never Gonna Give You Up.webm"),
+        "expected clean filename, got {}",
+        entry.file_path
+    );
+    if entry.file_path.ends_with(".m4a") {
+        let raw = std::fs::read(&entry.file_path).unwrap();
+        assert!(
+            !gt_local::is_fragmented_mp4(&raw),
+            "saved m4a must not be fMP4"
+        );
+        assert_eq!(
+            &raw[8..12],
+            b"M4A ",
+            "saved m4a must have standard M4A brand"
+        );
+        let probed = gt_local::probe_local_file(std::path::Path::new(&entry.file_path))
+            .expect("lofty must parse remuxed M4A tags and audio properties");
+        println!("Lofty probed live M4A: {probed:#?}");
+        assert_eq!(probed.title, "Never Gonna Give You Up");
+        assert_eq!(probed.artist, "Rick Astley");
+        assert_eq!(probed.album.as_deref(), Some("Whenever You Need Somebody"));
+        assert!(probed.duration_ms > 180_000);
+
+        #[cfg(target_os = "windows")]
+        {
+            let ps_script = format!(
+                "$s = New-Object -ComObject Shell.Application; $p = '{}'; $d = Split-Path $p; $f = Split-Path $p -Leaf; $ns = $s.Namespace($d); $it = $ns.ParseName($f); Write-Output ('TITLE=' + $ns.GetDetailsOf($it, 21)); Write-Output ('ARTIST=' + $ns.GetDetailsOf($it, 13)); Write-Output ('ALBUM=' + $ns.GetDetailsOf($it, 14)); Write-Output ('LENGTH=' + $ns.GetDetailsOf($it, 27))",
+                entry.file_path.replace('\'', "''")
+            );
+            let out = std::process::Command::new("powershell")
+                .args(["-NoProfile", "-Command", &ps_script])
+                .output()
+                .expect("run powershell shell check");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            println!("Windows Explorer Shell Properties:\n{stdout}");
+            assert!(stdout.contains("TITLE=Never Gonna Give You Up"));
+            assert!(stdout.contains("ARTIST=Rick Astley"));
+            assert!(stdout.contains("ALBUM=Whenever You Need Somebody"));
+        }
+    }
     let _ = tokio::fs::remove_dir_all(&temp_dir).await;
 }

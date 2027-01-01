@@ -368,7 +368,14 @@ impl PlaybackController {
             {
                 Ok(stream) => {
                     match cache
-                        .cache_stream(&db, &stream, &item.title, &item.subtitle, true)
+                        .cache_stream_with_artwork(
+                            &db,
+                            &stream,
+                            &item.title,
+                            &item.subtitle,
+                            item.thumbnail_url.as_deref(),
+                            true,
+                        )
                         .await
                     {
                         Ok(_) => {
@@ -443,7 +450,14 @@ impl PlaybackController {
                     .resolve(&vid, quality, session_owned.as_ref(), false)
                     .await
                     && cache
-                        .cache_stream(&db, &stream, &item.title, &item.subtitle, true)
+                        .cache_stream_with_artwork(
+                            &db,
+                            &stream,
+                            &item.title,
+                            &item.subtitle,
+                            item.thumbnail_url.as_deref(),
+                            true,
+                        )
                         .await
                         .is_ok()
                 {
@@ -1728,7 +1742,14 @@ impl PlaybackController {
             {
                 if precache && let Some(db) = &db {
                     let _ = cache
-                        .cache_stream(db, &stream, &next_item.title, &next_item.subtitle, false)
+                        .cache_stream_with_artwork(
+                            db,
+                            &stream,
+                            &next_item.title,
+                            &next_item.subtitle,
+                            next_item.thumbnail_url.as_deref(),
+                            false,
+                        )
                         .await;
                 }
                 eng_tx(EngineCommand::PreloadNext(stream));

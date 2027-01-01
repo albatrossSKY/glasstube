@@ -8,6 +8,11 @@ use reqwest::header::{CONTENT_RANGE, RANGE, USER_AGENT};
 use tokio::io::AsyncWriteExt;
 use tracing::{debug, info, warn};
 
+use crate::mp4_remux::{
+    AudioTagMetadata, build_safe_audio_filename, is_fragmented_mp4, parse_ytm_subtitle,
+    remux_fmp4_to_standard_m4a,
+};
+
 /// Download audio streams in 1 MB ranged slices. YouTube's `googlevideo.com` CDN throttles or
 /// drops full-file un-ranged GETs mid-body, whereas ranged chunks transfer at full line speed
 /// without hitting per-request timeouts or buffering the entire song in RAM.
@@ -47,10 +52,30 @@ impl OfflineCacheManager {
         artist: &str,
         pinned: bool,
     ) -> Result<OfflineCacheEntry> {
-        // Already cached on disk? Just update pinned status & access time!
+        self.cache_stream_with_artwork(db, stream, title, artist, None, pinned)
+            .await
+    }
+
+    /// Downloads a resolved audio stream, remuxes fragmented DASH MP4 into standard playable `.m4a`
+    /// with embedded Title/Artist/Album/Cover Art tags, saves it under a clean `"Artist - Title.ext"`
+    /// filename, and records it in SQLite.
+    pub async fn cache_stream_with_artwork(
+        &self,
+        db: &Database,
+        stream: &ResolvedStream,
+        title: &str,
+        artist: &str,
+        thumbnail_url: Option<&str>,
+        pinned: bool,
+    ) -> Result<OfflineCacheEntry> {
+        // Already cached on disk? Upgrade legacy fMP4/video-ID filename if needed, then update pinned/access time!
         if let Ok(Some(mut existing)) = db.get_offline_entry(&stream.video_id).await
             && std::path::Path::new(&existing.file_path).exists()
         {
+            if let Ok(Some(upgraded)) = self.maybe_upgrade_entry(db, &existing, thumbnail_url).await
+            {
+                existing = upgraded;
+            }
             if pinned && !existing.pinned {
                 existing.pinned = true;
                 db.upsert_offline_entry(&existing).await?;
@@ -62,27 +87,44 @@ impl OfflineCacheManager {
 
         tokio::fs::create_dir_all(&self.cache_dir).await?;
         let ext = stream.codec.container_hint();
-        let safe_id: String = stream
+        let (clean_artist, album) = parse_ytm_subtitle(artist);
+        let file_path =
+            self.allocate_target_path(&clean_artist, title, &stream.video_id, ext, None);
+
+        let safe_tmp_id: String = stream
             .video_id
             .chars()
             .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
             .collect();
-        let file_path = self.cache_dir.join(format!("{safe_id}.{ext}"));
-
-        let tmp_path = file_path.with_extension("part");
+        let tmp_path = self.cache_dir.join(format!(".{safe_tmp_id}.part"));
         let download_res = self.download_to_file(stream, &tmp_path).await;
-        let size_bytes = match download_res {
-            Ok(n) => n,
-            Err(err) => {
-                let _ = tokio::fs::remove_file(&tmp_path).await;
-                return Err(err);
-            }
+        if let Err(err) = download_res {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            return Err(err);
+        }
+
+        // Fetch optional cover art in parallel/short timeout so downloaded files have real album art.
+        let cover_art = match thumbnail_url {
+            Some(url) if !url.trim().is_empty() => self.fetch_cover_art(url).await,
+            _ => None,
+        };
+        let tags = AudioTagMetadata {
+            title: title.trim().to_string(),
+            artist: if clean_artist.is_empty() {
+                artist.trim().to_string()
+            } else {
+                clean_artist.clone()
+            },
+            album,
+            cover_art,
         };
 
-        if tokio::fs::rename(&tmp_path, &file_path).await.is_err() {
-            let _ = tokio::fs::remove_file(&file_path).await;
-            tokio::fs::rename(&tmp_path, &file_path).await?;
-        }
+        // If YouTube served a fragmented DASH MP4 (`ftypdash` + `moof`/`mdat`), losslessly remux
+        // it into a standard fast-start `.m4a` with full `stts/stsc/stsz/stco` tables and MP4 tags
+        // so Windows Media Player, macOS Finder, VLC, phones, and car stereos play and read it cleanly.
+        let size_bytes = self
+            .finalize_audio_file(&tmp_path, &file_path, &tags)
+            .await?;
 
         let entry = OfflineCacheEntry {
             video_id: stream.video_id.clone(),
@@ -101,11 +143,191 @@ impl OfflineCacheManager {
 
         info!(
             video_id = %entry.video_id,
+            file = %file_path.display(),
             kb = size_bytes / 1024,
             pinned,
-            "cached audio track locally"
+            "cached standard tagged audio track locally"
         );
         Ok(entry)
+    }
+
+    fn allocate_target_path(
+        &self,
+        artist: &str,
+        title: &str,
+        video_id: &str,
+        ext: &str,
+        current_path: Option<&Path>,
+    ) -> PathBuf {
+        let base_name = build_safe_audio_filename(artist, title, video_id, ext);
+        let candidate = self.cache_dir.join(&base_name);
+        if !candidate.exists() || current_path.is_some_and(|p| p == candidate) {
+            return candidate;
+        }
+        let stem = candidate
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(video_id);
+        for n in 2..=99 {
+            let alt = self.cache_dir.join(format!("{stem} ({n}).{ext}"));
+            if !alt.exists() || current_path.is_some_and(|p| p == alt) {
+                return alt;
+            }
+        }
+        self.cache_dir.join(format!("{stem} [{video_id}].{ext}"))
+    }
+
+    async fn fetch_cover_art(&self, url: &str) -> Option<Vec<u8>> {
+        let resp = self
+            .http
+            .get(url)
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let bytes = resp.bytes().await.ok()?;
+        if bytes.len() >= 16 && bytes.len() <= 4 * 1024 * 1024 {
+            Some(bytes.to_vec())
+        } else {
+            None
+        }
+    }
+
+    async fn finalize_audio_file(
+        &self,
+        tmp_path: &Path,
+        dest_path: &Path,
+        tags: &AudioTagMetadata,
+    ) -> Result<u64> {
+        let raw = tokio::fs::read(tmp_path).await?;
+        let final_bytes = if is_fragmented_mp4(&raw) {
+            match remux_fmp4_to_standard_m4a(&raw, tags) {
+                Ok(standard_m4a) => standard_m4a,
+                Err(err) => {
+                    warn!("fMP4 remux failed, keeping original stream: {err}");
+                    raw
+                }
+            }
+        } else {
+            raw
+        };
+
+        let size_bytes = final_bytes.len() as u64;
+        tokio::fs::write(tmp_path, &final_bytes).await?;
+
+        if tokio::fs::rename(tmp_path, dest_path).await.is_err() {
+            let _ = tokio::fs::remove_file(dest_path).await;
+            tokio::fs::rename(tmp_path, dest_path).await?;
+        }
+        Ok(size_bytes)
+    }
+
+    /// Automatically repairs legacy cached files (old `<video_id>.m4a` filenames or unplayable
+    /// fragmented `ftypdash` containers) in place so existing downloads immediately become clean,
+    /// tagged, universally playable `"Artist - Title.m4a"` files.
+    async fn maybe_upgrade_entry(
+        &self,
+        db: &Database,
+        entry: &OfflineCacheEntry,
+        thumbnail_url: Option<&str>,
+    ) -> Result<Option<OfflineCacheEntry>> {
+        let old_path = PathBuf::from(&entry.file_path);
+        if !old_path.exists() {
+            return Ok(None);
+        }
+
+        let ext = old_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or_else(|| entry.codec.container_hint());
+        let (clean_artist, album) = parse_ytm_subtitle(&entry.artist);
+        let desired_path = self.allocate_target_path(
+            &clean_artist,
+            &entry.title,
+            &entry.video_id,
+            ext,
+            Some(&old_path),
+        );
+
+        // Fast 16-byte header sniff: only read the full file when it's a legacy `<video_id>.ext`
+        // filename or starts with `ftypdash` (not yet upgraded to standard `ftypM4A `).
+        let legacy_name = old_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .is_some_and(|stem| stem == entry.video_id);
+        let mut head = [0u8; 16];
+        let head_len = {
+            use tokio::io::AsyncReadExt;
+            let mut f = tokio::fs::File::open(&old_path).await?;
+            f.read(&mut head).await.unwrap_or(0)
+        };
+        let is_standard_m4a = head_len >= 12 && &head[4..8] == b"ftyp" && &head[8..12] == b"M4A ";
+        if is_standard_m4a && !legacy_name {
+            return Ok(None);
+        }
+
+        let raw_head = tokio::fs::read(&old_path).await?;
+        let needs_remux = is_fragmented_mp4(&raw_head);
+
+        if !needs_remux && !legacy_name {
+            return Ok(None);
+        }
+
+        let cover_art = match thumbnail_url {
+            Some(url) if !url.trim().is_empty() => self.fetch_cover_art(url).await,
+            _ => None,
+        };
+        let tags = AudioTagMetadata {
+            title: entry.title.trim().to_string(),
+            artist: if clean_artist.is_empty() {
+                entry.artist.trim().to_string()
+            } else {
+                clean_artist
+            },
+            album,
+            cover_art,
+        };
+
+        let out_bytes = if needs_remux {
+            match remux_fmp4_to_standard_m4a(&raw_head, &tags) {
+                Ok(b) => b,
+                Err(err) => {
+                    warn!(
+                        video_id = %entry.video_id,
+                        "could not remux legacy cached fMP4: {err}"
+                    );
+                    raw_head
+                }
+            }
+        } else {
+            raw_head
+        };
+
+        let tmp_path = self
+            .cache_dir
+            .join(format!(".upgrade_{}.part", entry.video_id));
+        tokio::fs::write(&tmp_path, &out_bytes).await?;
+        if tokio::fs::rename(&tmp_path, &desired_path).await.is_err() {
+            let _ = tokio::fs::remove_file(&desired_path).await;
+            tokio::fs::rename(&tmp_path, &desired_path).await?;
+        }
+        if desired_path != old_path {
+            let _ = tokio::fs::remove_file(&old_path).await;
+        }
+
+        let mut updated = entry.clone();
+        updated.file_path = desired_path.to_string_lossy().into_owned();
+        updated.size_bytes = out_bytes.len() as u64;
+        db.upsert_offline_entry(&updated).await?;
+        info!(
+            video_id = %updated.video_id,
+            file = %desired_path.display(),
+            "upgraded legacy offline download to standard tagged M4A"
+        );
+        Ok(Some(updated))
     }
 
     async fn download_to_file(&self, stream: &ResolvedStream, dest: &Path) -> Result<u64> {
@@ -294,7 +516,12 @@ impl OfflineCacheManager {
         &self,
         db: &Database,
     ) -> Result<(Vec<OfflineCacheEntry>, OfflineCacheStats)> {
-        let entries = db.list_offline_entries().await?;
+        let mut entries = db.list_offline_entries().await?;
+        for entry in &mut entries {
+            if let Ok(Some(upgraded)) = self.maybe_upgrade_entry(db, entry, None).await {
+                *entry = upgraded;
+            }
+        }
         let pinned_entries = entries.iter().filter(|e| e.pinned).count();
         let total_bytes = entries.iter().map(|e| e.size_bytes).sum();
         let stats = OfflineCacheStats {
