@@ -96,16 +96,13 @@ pub fn show_playlist_intelligence_card(app: &mut GlassTubeApp, ui: &mut Ui) {
 
                     ui.space(6.0);
                     config_changed |= ui
-                        .toggle(
-                            &mut app.pi_config.deduplicate,
-                            "Avoid Duplicates (exact ID & normalized title)",
-                        )
+                        .toggle(&mut app.pi_config.deduplicate, "Avoid duplicate tracks")
                         .changed;
                     ui.space(4.0);
                     config_changed |= ui
                         .toggle(
                             &mut app.pi_config.auto_transitions,
-                            "Automatic Per-Track Transitions (adaptive DJ Bass Swap / Crossfade)",
+                            "Automatic per-track transitions",
                         )
                         .changed;
                 }
@@ -170,58 +167,66 @@ pub fn show_playlist_intelligence_card(app: &mut GlassTubeApp, ui: &mut Ui) {
                 return;
             }
 
-            // 3. Summary Metric Cards (4 columns via ui.grid)
+            // 3. Summary Metric Cards (4 columns on wide screens, 2×2 grid on narrow screens)
             let dup_count = preview.removed_duplicate_queue_ids.len();
-            ui.grid(4, 10.0, |ui, col| match col {
-                0 => {
+            let dup_heading = if dup_count == 0 {
+                "Clean".to_string()
+            } else {
+                format!("-{dup_count}")
+            };
+            let dup_sub = if dup_count == 0 {
+                "0 duplicates".to_string()
+            } else {
+                "Will be removed".to_string()
+            };
+            let cards = [
+                (
+                    "Overall Flow",
+                    format!("{}%", preview.overall_flow_score),
+                    preview.config.curve.label().to_string(),
+                ),
+                (
+                    "Harmonic & BPM",
+                    format!("{}%", preview.harmonic_score),
+                    format!(
+                        "{}/{} analyzed",
+                        preview.analyzed_count, preview.total_count
+                    ),
+                ),
+                (
+                    "Artist Diversity",
+                    format!("{}%", preview.artist_diversity_score),
+                    format!("Min gap: {}", preview.config.min_artist_gap),
+                ),
+                ("Duplicates", dup_heading, dup_sub),
+            ];
+            let metric_cols = if ui.available_width() >= 760.0 { 4 } else { 2 };
+            for chunk in cards.chunks(metric_cols) {
+                ui.grid(metric_cols, 10.0, |ui, col| {
+                    let Some((title, val, sub)) = chunk.get(col) else {
+                        return;
+                    };
                     ui.card(|ui| {
-                        ui.caption("Overall Flow");
-                        ui.heading(&format!("{}%", preview.overall_flow_score));
-                        ui.caption(preview.config.curve.label());
+                        ui.caption(title);
+                        ui.heading(val);
+                        ui.caption(sub);
                     });
+                });
+                if metric_cols == 2 {
+                    ui.space(8.0);
                 }
-                1 => {
-                    ui.card(|ui| {
-                        ui.caption("Harmonic & BPM");
-                        ui.heading(&format!("{}%", preview.harmonic_score));
-                        ui.caption(&format!(
-                            "{}/{} PCM analyzed",
-                            preview.analyzed_count, preview.total_count
-                        ));
-                    });
-                }
-                2 => {
-                    ui.card(|ui| {
-                        ui.caption("Artist Diversity");
-                        ui.heading(&format!("{}%", preview.artist_diversity_score));
-                        ui.caption(&format!("Min gap: {}", preview.config.min_artist_gap));
-                    });
-                }
-                _ => {
-                    ui.card(|ui| {
-                        ui.caption("Duplicates");
-                        if dup_count == 0 {
-                            ui.heading("Clean");
-                            ui.caption("0 duplicates found");
-                        } else {
-                            ui.heading(&format!("-{dup_count}"));
-                            ui.caption("Will be removed");
-                        }
-                    });
-                }
-            });
+            }
 
             ui.space(12.0);
 
             // 4. Interactive Visual Playlist Progression Canvas!
-            ui.horizontal(|ui| {
-                ui.strong("Visual Progression Preview");
-                ui.spacer();
-                ui.caption("Dashed = Target Curve  ·  Solid = Energy  ·  Cyan = BPM  ·  Green = DJ Bass Swap");
-            });
+            ui.strong("Visual Progression Preview");
+            ui.caption(
+                "Dashed = Target Curve · Solid = Energy · Cyan = BPM · Green = DJ Bass Swap",
+            );
             ui.space(6.0);
 
-            let canvas_w = ui.available_width().max(260.0);
+            let canvas_w = ui.available_width().floor().max(260.0);
             let canvas_r = ui.allocate(vec2(canvas_w, 192.0));
             let hovered_idx = paint_progression_canvas(ui, canvas_r, &preview);
 

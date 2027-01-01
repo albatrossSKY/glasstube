@@ -2,6 +2,26 @@
 
 All notable changes to **GlassTube** are documented in this file.
 
+## [0.5.0] — 2027-01-01
+
+### Added
+- **Advanced Playlist Intelligence Studio (`gt-core`, `gt-dsp`, `gt-audio`, `gt-app`, `gt-ui`)**:
+  - Upgraded Auto-DJ with **5 Playlist Energy Curves** (*Peak Arc*, *Warm-Up Ramp*, *Chill Cooldown*, *Rollercoaster*, *Steady Flow*), weighted **BPM compatibility** (including half-time `0.5×` & double-time `2×` locks), **Camelot Wheel Key compatibility** (*Exact*, *Harmonic ±1*, *Relative Maj/Min*, *Energy Boost +2*), **Mood transition smoothness**, configurable **Artist Diversity** spacing (`min_artist_gap`), and **Duplicate Avoidance** (exact ID + normalized `artist::title` stripping `(Official Audio)`, `[Remastered]`, `feat.`).
+  - Added **Automatic Per-Track Transitions**: computes per-pair optimal transitions (*DJ Bass Swap*, adaptive *Smooth Crossfade*, or clean gapless cut) and sends them live to `gt-audio` (`EngineCommand::SetNextTransition`) during next-track preloading.
+  - Built an interactive **Visual Progression Preview Canvas** inside **Sound Lab** (and linked from the Queue Drawer's **Auto-DJ** button) plotting the dashed target energy curve, actual energy progression bars & transition-colored segments, BPM sparkline, hoverable track inspection readouts, Flow / Harmonic / Artist Diversity / Duplicates telemetry cards, and one-click **Apply Plan to Queue**.
+- **Local-First Music Discovery Engine (`gt-core`, `gt-db`, `gt-innertube`, `gt-app`, `gt-ui`)**:
+  - Built on Artist Release Radar inside **Explore** with dedicated tabs (*Overview*, *Similar Artists*, *New Albums*, *Time Capsule*, *Genre Explorer*, *YouTube Charts*).
+  - **100% Local-First SQLite Engine** (`gt-db::discovery`): computes **Forgotten Favorites**, **Tracks You Haven't Heard in Years (Time Capsule)** (oldest archived plays + unplayed local Hi-Res FLAC/MP3 gems), and instant **Local Discovery Playlists** (*Forgotten Favorites*, *Time Capsule Mix*, *Deep Cuts Rediscovery*, *Unplayed Local Hi-Res Gems*) with zero network dependency.
+  - **Hybrid InnerTube Augmentation** (`gt-innertube::discovery`): discovers **Artists Similar to Your Favorites** (filtering out already-overplayed artists), surfaces **Recently Released Albums** from favorite & similar artists, generates **Listening-History-Based Recommendations** via Watch Radio seeded from local SQLite history, and provides an interactive **Genre Explorer** across 14 curated genres.
+
+### Fixed
+- **CI, Diagnostics & Layout Settle (`gt-resolver`, `gt-ui`, `.github/workflows`)**:
+  - Preserved the primary YouTube InnerTube error in `CompositeResolver::resolve` whenever the `yt-dlp` fallback is merely absent on `PATH`.
+  - Updated `.github/workflows/playback-health.yml` to classify unauthenticated GitHub Actions datacenter-IP bot challenges (`LOGIN_REQUIRED`) as warnings rather than false-alarm failures/issues, while still failing loudly on real resolver or container regressions.
+  - Fixed narrow-viewport (`860×560`) layout settle in the Playlist Intelligence Studio across Linux/macOS/Windows font metrics, extended CI job timeout to 30m, and resolved Cargo workspace manifest warnings.
+
+---
+
 ## [0.4.0] — 2027-01-01
 
 ### Added

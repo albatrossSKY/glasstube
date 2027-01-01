@@ -1269,3 +1269,440 @@ fn capture_v03_feature_screenshots() {
         &out_dir.join("13-wake-alarm-health-diagnostics.png"),
     );
 }
+
+#[tokio::test]
+#[ignore = "captures v0.4-v0.5 GPU screenshots (Playlist Intelligence, Discovery Engine, Reworked Recap) into docs/screenshots/"]
+async fn generate_v05_screenshots() {
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..");
+    let out_dir = repo_root.join("docs").join("screenshots");
+    std::fs::create_dir_all(&out_dir).expect("create docs/screenshots");
+
+    let http = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .build()
+        .expect("http client");
+    let api = InnerTubeClient::new(http.clone(), None);
+    let art_cache = Arc::new(ArtworkCache::new(
+        http.clone(),
+        std::env::temp_dir().join("glasstube_shot_art_v05"),
+    ));
+
+    // Fetch real YouTube Music tracks & albums for authentic cover art in screenshots
+    let search_songs = api
+        .search(
+            "Daft Punk M83 Tame Impala synthwave",
+            SearchFilter::Songs,
+            None,
+        )
+        .await
+        .expect("search songs");
+    let search_albums = api
+        .search("M83 The Midnight Daft Punk", SearchFilter::Albums, None)
+        .await
+        .expect("search albums");
+    let search_artists = api
+        .search(
+            "The Midnight Kavinsky Porter Robinson",
+            SearchFilter::Artists,
+            None,
+        )
+        .await
+        .expect("search artists");
+
+    let live_songs: Vec<gt_core::MediaItem> = search_songs
+        .shelves
+        .into_iter()
+        .flat_map(|s| s.items)
+        .filter(|i| i.video_id.is_some())
+        .take(10)
+        .collect();
+    let live_albums: Vec<gt_core::MediaItem> = search_albums
+        .shelves
+        .into_iter()
+        .flat_map(|s| s.items)
+        .take(8)
+        .collect();
+    let live_artists: Vec<gt_core::MediaItem> = search_artists
+        .shelves
+        .into_iter()
+        .flat_map(|s| s.items)
+        .take(6)
+        .collect();
+
+    let (cmd_tx, _cmd_rx) = mpsc::channel::<AppCommand>();
+    let (ev_tx, ev_rx) = mpsc::channel::<AppEvent>();
+    let waker: SharedWaker = Arc::new(Mutex::new(None));
+
+    let cfg = AppConfig {
+        theme_mode: gt_core::ThemeMode::Dark,
+        glass_theme: gt_core::GlassThemePreset::FrostedObsidian,
+        dynamic_artwork_colors: true,
+        ..Default::default()
+    };
+
+    let mut app = GlassTubeApp::new(
+        cfg,
+        None,
+        AuthStatus::SignedIn {
+            active_account: Some(AccountProfile {
+                name: "GlassTube Listener".into(),
+                handle: Some("@audiophile".into()),
+                email: None,
+                avatar_url: None,
+                auth_user: "0".into(),
+                page_id: None,
+                is_brand_account: false,
+                is_selected: true,
+            }),
+            accounts: vec![],
+            keyring_backend: "OS Keyring".into(),
+        },
+        cmd_tx,
+        ev_rx,
+        waker,
+    );
+    app.window_chrome = WindowChromeHandle::headless_custom_titlebar();
+
+    let mut host = Headless::new(WIDTH, HEIGHT, 1.0).expect("GPU headless renderer");
+    app.setup(&mut host.ctx);
+
+    // Pre-fetch artwork for all items so cards render crisply
+    let mut urls: HashSet<String> = HashSet::new();
+    for item in live_songs
+        .iter()
+        .chain(live_albums.iter())
+        .chain(live_artists.iter())
+    {
+        if let Some(u) = item.thumbnail_url.as_deref() {
+            urls.insert(u.to_string());
+        }
+    }
+    for url in &urls {
+        if let Ok(payload) = art_cache.fetch(url, 512).await {
+            let _ = ev_tx.send(AppEvent::ArtworkLoaded(payload));
+        }
+    }
+    if let Some(hero_url) = live_songs.first().and_then(|s| s.thumbnail_url.as_deref())
+        && let Ok(payload) = art_cache.fetch(hero_url, 1200).await
+    {
+        let _ = ev_tx.send(AppEvent::ArtworkLoaded(payload));
+    }
+
+    // Build realistic queue + Playlist Intelligence preview
+    let bpm_table = [
+        98.0_f32, 108.0, 118.0, 124.0, 126.0, 128.0, 122.0, 112.0, 102.0, 94.0,
+    ];
+    let cam_table = ["8A", "8A", "9A", "9A", "10A", "10B", "9B", "9A", "8A", "7A"];
+    let eng_table = [
+        0.28_f32, 0.42, 0.60, 0.78, 0.88, 0.91, 0.76, 0.58, 0.44, 0.34,
+    ];
+
+    let queue_items: Vec<QueueItem> = live_songs
+        .iter()
+        .enumerate()
+        .map(|(i, it)| QueueItem {
+            queue_id: (i + 1) as u64,
+            item: it.clone(),
+        })
+        .collect();
+
+    let inputs: Vec<gt_dsp::IntelligenceTrackInput> = queue_items
+        .iter()
+        .enumerate()
+        .map(|(i, q)| gt_dsp::IntelligenceTrackInput {
+            queue_id: q.queue_id,
+            video_id: q.item.video_id.clone(),
+            title: q.item.title.clone(),
+            artist: q.item.subtitle.clone(),
+            duration_secs: Some(224),
+            analysis: Some(TrackAnalysis {
+                bpm: Some(bpm_table[i % bpm_table.len()]),
+                camelot_key: Some(cam_table[i % cam_table.len()].into()),
+                musical_key: Some(cam_table[i % cam_table.len()].into()),
+                energy: eng_table[i % eng_table.len()],
+            }),
+        })
+        .collect();
+
+    let pi_cfg = gt_core::PlaylistIntelligenceConfig {
+        curve: gt_core::EnergyCurvePreset::PeakArc,
+        ..Default::default()
+    };
+    let pi_preview = if inputs.len() >= 2 {
+        gt_dsp::plan_playlist_intelligence(Some(&inputs[0]), &inputs[1..], pi_cfg)
+    } else {
+        gt_core::PlaylistIntelligencePreview::default()
+    };
+
+    let _ = ev_tx.send(AppEvent::QueueUpdated(gt_core::QueueState {
+        items: queue_items,
+        current_index: Some(0),
+        autoplay: true,
+        ..Default::default()
+    }));
+    let _ = ev_tx.send(AppEvent::PlaybackUpdated(PlaybackSnapshot {
+        status: PlaybackStatus::Playing,
+        position_ms: 82_000,
+        duration_ms: 243_000,
+        buffered_fraction: 0.9,
+        muted: false,
+        loudness_db: Some(-1.2),
+        output_device: Some("Studio DAC (48 kHz)".into()),
+        resolver_source: Some("InnerTube/IOS_PRODUCER".into()),
+        bit_perfect_status: gt_core::BitPerfectStatus::default(),
+        signal_path: SignalPathInfo {
+            source_label: "YouTube Music".into(),
+            codec: "AAC".into(),
+            sample_rate_hz: 48_000,
+            bit_depth: None,
+            bitrate_kbps: Some(256),
+            bit_perfect_intact: false,
+        },
+        ab_loop_start_ms: None,
+        ab_loop_end_ms: None,
+        last_error: None,
+    }));
+    let _ = ev_tx.send(AppEvent::TrackAnalysisLoaded {
+        video_id: live_songs
+            .first()
+            .and_then(|s| s.video_id.clone())
+            .unwrap_or_default(),
+        analysis: TrackAnalysis {
+            bpm: Some(124.0),
+            camelot_key: Some("9A".into()),
+            musical_key: Some("E Min".into()),
+            energy: 0.78,
+        },
+    });
+    let _ = ev_tx.send(AppEvent::PlaylistIntelligencePreviewReady(pi_preview));
+
+    // Shot 14: Sound Lab — Advanced Playlist Intelligence Studio (scroll straight to the card!)
+    app.navigate_to(NavSection::SoundLab);
+    host.step(&mut app, 1.0 / 60.0, &[]);
+    if let Some(hero_url) = live_songs.first().and_then(|s| s.thumbnail_url.as_deref()) {
+        app.active_palette = app.artwork.get_palette(hero_url);
+    }
+    host.step(
+        &mut app,
+        1.0 / 60.0,
+        &[
+            rust_glass::input::Event::PointerMoved(rust_glass::vec2(720.0, 450.0)),
+            rust_glass::input::Event::Scroll(rust_glass::vec2(0.0, -2100.0)),
+        ],
+    );
+    save_shot(
+        &mut host,
+        &mut app,
+        &out_dir.join("14-playlist-intelligence.png"),
+    );
+
+    // Shot 15: Explore — Local-First Music Discovery Engine
+    let forgotten: Vec<gt_core::DiscoveryTrack> = live_songs
+        .iter()
+        .take(5)
+        .enumerate()
+        .map(|(i, it)| gt_core::DiscoveryTrack {
+            item: it.clone(),
+            reason: format!("Last played {} months ago · {} plays", i + 2, 16 - i * 2),
+            play_count: (16 - i * 2) as u64,
+            days_since_played: Some(((i + 2) * 30) as u64),
+            is_local_first: true,
+        })
+        .collect();
+    let unheard: Vec<gt_core::DiscoveryTrack> = live_songs
+        .iter()
+        .skip(3)
+        .take(5)
+        .enumerate()
+        .map(|(i, it)| gt_core::DiscoveryTrack {
+            item: it.clone(),
+            reason: if i == 0 {
+                "Haven't heard in 2 years".into()
+            } else if i == 1 {
+                "Unplayed Local Hi-Res · 96.0 kHz".into()
+            } else {
+                format!("Haven't heard in over a year · {} plays", i + 1)
+            },
+            play_count: (i + 1) as u64,
+            days_since_played: Some(420 + (i as u64) * 90),
+            is_local_first: true,
+        })
+        .collect();
+    let history_recs: Vec<gt_core::DiscoveryTrack> = live_songs
+        .iter()
+        .skip(2)
+        .take(6)
+        .map(|it| gt_core::DiscoveryTrack {
+            item: it.clone(),
+            reason: "Because you listen to Midnight City".into(),
+            play_count: 0,
+            days_since_played: None,
+            is_local_first: false,
+        })
+        .collect();
+    let similar_artists: Vec<gt_core::SimilarArtistPick> = live_artists
+        .iter()
+        .take(6)
+        .enumerate()
+        .map(|(i, a)| {
+            let base = if i % 2 == 0 { "M83" } else { "Daft Punk" };
+            gt_core::SimilarArtistPick {
+                artist: a.clone(),
+                based_on_artist: base.into(),
+                similarity_note: format!("Similar to {base}"),
+            }
+        })
+        .collect();
+    let discovery_playlists = vec![
+        gt_core::DiscoveryPlaylist {
+            id: "local_ff".into(),
+            title: "Forgotten Favorites".into(),
+            subtitle: "14 beloved tracks waiting for a comeback".into(),
+            badge: "Local SQLite".into(),
+            is_local_first: true,
+            tracks: live_songs.clone(),
+        },
+        gt_core::DiscoveryPlaylist {
+            id: "local_tc".into(),
+            title: "Time Capsule Mix".into(),
+            subtitle: "12 long-unheard gems & unplayed local Hi-Res files".into(),
+            badge: "Time Capsule".into(),
+            is_local_first: true,
+            tracks: live_songs.clone(),
+        },
+        gt_core::DiscoveryPlaylist {
+            id: "local_deep".into(),
+            title: "Deep Cuts Rediscovery".into(),
+            subtitle: "18 under-played tracks across 15 artists".into(),
+            badge: "Local SQLite".into(),
+            is_local_first: true,
+            tracks: live_songs.clone(),
+        },
+        gt_core::DiscoveryPlaylist {
+            id: "hybrid_radar".into(),
+            title: "Listening-History Radar".into(),
+            subtitle: "20 fresh picks seeded from your SQLite taste profile".into(),
+            badge: "Hybrid Radio".into(),
+            is_local_first: false,
+            tracks: live_songs.clone(),
+        },
+    ];
+
+    let hub = gt_core::DiscoveryHubData {
+        local_profile: gt_core::LocalDiscoveryProfile {
+            total_history_plays: 486,
+            unique_artists_count: 74,
+            unique_tracks_count: 218,
+            local_library_count: 64,
+            favorite_artists: vec!["M83".into(), "Daft Punk".into(), "Tame Impala".into()],
+            seed_tracks: vec![],
+            forgotten_favorites: forgotten,
+            unheard_in_years: unheard,
+            local_playlists: discovery_playlists.iter().take(3).cloned().collect(),
+        },
+        similar_artists,
+        recent_albums: live_albums.clone(),
+        history_recommendations: history_recs,
+        discovery_playlists,
+        online_enriched: true,
+        last_updated_label: "13:45".into(),
+    };
+    let _ = ev_tx.send(AppEvent::DiscoveryHubLoaded(Box::new(hub)));
+    app.discovery_tab = gt_ui::DiscoveryTab::Overview;
+    app.navigate_to(NavSection::Explore);
+    host.step(
+        &mut app,
+        1.0 / 60.0,
+        &[
+            rust_glass::input::Event::PointerMoved(rust_glass::vec2(720.0, 450.0)),
+            rust_glass::input::Event::Scroll(rust_glass::vec2(0.0, 6000.0)),
+        ],
+    );
+    save_shot(
+        &mut host,
+        &mut app,
+        &out_dir.join("15-discovery-engine.png"),
+    );
+
+    // Shot 06 (Refreshed): Reworked Interactive Recap Studio
+    let top_tracks: Vec<TopTrackStat> = live_songs
+        .iter()
+        .take(6)
+        .enumerate()
+        .map(|(i, s)| TopTrackStat {
+            video_id: s.video_id.clone().unwrap_or_default(),
+            title: s.title.clone(),
+            artist: s.subtitle.clone(),
+            play_count: (32 - i * 4) as u64,
+            total_secs: ((32 - i * 4) * 230) as u64,
+            last_played_at: Some("2027-01-01T18:30:00Z".into()),
+            share_percent: (28 - i * 4).max(6) as u8,
+        })
+        .collect();
+    let top_artists: Vec<TopArtistStat> = live_songs
+        .iter()
+        .take(5)
+        .enumerate()
+        .map(|(i, s)| TopArtistStat {
+            artist: s
+                .subtitle
+                .split(['•', '·'])
+                .next()
+                .unwrap_or(&s.subtitle)
+                .trim()
+                .to_string(),
+            play_count: (58 - i * 9) as u64,
+            total_secs: ((58 - i * 9) * 225) as u64,
+            unique_tracks: (14 - i * 2) as u64,
+            top_track_video_id: s.video_id.clone(),
+            top_track_title: Some(s.title.clone()),
+            share_percent: (32 - i * 5).max(8) as u8,
+        })
+        .collect();
+    let recent_plays: Vec<gt_core::RecentPlayStat> = live_songs
+        .iter()
+        .take(5)
+        .map(|s| gt_core::RecentPlayStat {
+            video_id: s.video_id.clone().unwrap_or_default(),
+            title: s.title.clone(),
+            artist: s.subtitle.clone(),
+            played_at: "2027-01-01T18:30:00Z".into(),
+            duration_secs: 232,
+        })
+        .collect();
+    let recap = RecapReport {
+        period: RecapPeriod::Last30Days,
+        total_plays: 486,
+        total_secs: 109_800,
+        unique_tracks: 218,
+        unique_artists: 74,
+        current_streak_days: 14,
+        longest_streak_days: 29,
+        active_days_count: 26,
+        avg_daily_mins: 70,
+        peak_hour: Some(21),
+        peak_weekday: Some(4),
+        discovery_percent: 64,
+        listening_persona: "Golden-Hour Listener · Curator".into(),
+        top_artists,
+        top_tracks,
+        recent_plays,
+        hour_distribution: [
+            4, 2, 1, 0, 0, 2, 5, 9, 14, 18, 22, 26, 30, 28, 32, 36, 42, 48, 54, 62, 68, 74, 52, 24,
+        ],
+        weekday_distribution: [58, 64, 70, 76, 94, 82, 42],
+    };
+    let _ = ev_tx.send(AppEvent::RecapLoaded(recap));
+    app.navigate_to(NavSection::Recap);
+    host.step(
+        &mut app,
+        1.0 / 60.0,
+        &[
+            rust_glass::input::Event::PointerMoved(rust_glass::vec2(720.0, 450.0)),
+            rust_glass::input::Event::Scroll(rust_glass::vec2(0.0, 6000.0)),
+        ],
+    );
+    save_shot(&mut host, &mut app, &out_dir.join("06-recap.png"));
+}
