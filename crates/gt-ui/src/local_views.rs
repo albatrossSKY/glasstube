@@ -3,7 +3,20 @@ use gt_core::{AppCommand, LibraryTab, LocalTrack, SmartPlaylistRule};
 use rust_glass::prelude::*;
 
 use crate::GlassTubeApp;
-use crate::media::{show_full_text_tooltip, truncate_str};
+use crate::media::show_full_text_tooltip;
+
+/// Middle-elides a file path only when it exceeds `max_chars` so both drive/root and filename stay visible.
+fn elide_path_middle(path: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = path.chars().collect();
+    if chars.len() <= max_chars || max_chars < 12 {
+        return path.to_string();
+    }
+    let tail_len = (max_chars * 3 / 5).max(8);
+    let head_len = max_chars.saturating_sub(tail_len + 1);
+    let head: String = chars[..head_len].iter().collect();
+    let tail: String = chars[chars.len() - tail_len..].iter().collect();
+    format!("{head}…{tail}")
+}
 
 /// Unified sub-views inside the Library page (cloud synced + local/offline/smart).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -201,14 +214,33 @@ pub fn show_local_files_view(app: &mut GlassTubeApp, ui: &mut Ui) {
             }
             ui.horizontal(|ui| {
                 let item = t.to_media_item();
-                let title_r = ui.button(&truncate_str(&t.title, 38));
-                show_full_text_tooltip(ui, &title_r, &t.title);
-                if title_r.clicked() {
+                let play_r = ui.add(Button::icon_only(Icon::Play));
+                show_full_text_tooltip(ui, &play_r, &format!("Play \"{}\"", t.title));
+                if play_r.clicked() {
                     app.send_command(AppCommand::PlayTrack(item.clone()));
                 }
-                let artist_r = ui.caption(&truncate_str(&t.artist, 24));
-                show_full_text_tooltip(ui, &artist_r, &t.artist);
-                ui.spacer();
+
+                Fill::new().min(180.0).show(ui, |ui| {
+                    let avail_w = ui.available_width().max(180.0).floor();
+                    let title_r = ui.strong(&t.title);
+                    show_full_text_tooltip(ui, &title_r, &t.title);
+                    let artist_line = match &t.album {
+                        Some(alb) if !alb.trim().is_empty() => format!("{} · {alb}", t.artist),
+                        _ => t.artist.clone(),
+                    };
+                    let artist_r = ui.caption(&artist_line);
+                    show_full_text_tooltip(ui, &artist_r, &artist_line);
+
+                    let path_budget = ((avail_w - 36.0) / 6.6).clamp(24.0, 140.0) as usize;
+                    let path_label = elide_path_middle(&t.path, path_budget);
+                    let path_r =
+                        ui.add(Button::new(&path_label).icon(Icon::Folder).small().clear());
+                    show_full_text_tooltip(ui, &path_r, &format!("Show in folder: {}", t.path));
+                    if path_r.clicked() {
+                        app.send_command(AppCommand::RevealLocalFile(t.path.clone()));
+                    }
+                });
+
                 let badge = match (t.is_lossless, t.bit_depth) {
                     (true, Some(bd)) => format!(
                         "{} {bd}b/{:.1}k",
@@ -222,7 +254,21 @@ pub fn show_local_files_view(app: &mut GlassTubeApp, ui: &mut Ui) {
                     ),
                 };
                 ui.caption(&badge);
-                if ui.add(Button::icon_only(Icon::Plus)).clicked() {
+                let reveal_r = ui.add(Button::icon_only(Icon::Folder));
+                show_full_text_tooltip(ui, &reveal_r, "Show file in folder");
+                if reveal_r.clicked() {
+                    app.send_command(AppCommand::RevealLocalFile(t.path.clone()));
+                }
+                let copy_r = ui.add(Button::icon_only(Icon::Copy));
+                show_full_text_tooltip(ui, &copy_r, "Copy local file path");
+                if copy_r.clicked() {
+                    ui.ctx.copy_text(&t.path);
+                    ui.ctx
+                        .toast(Some(Icon::Check), "Copied local file path to clipboard.");
+                }
+                let queue_r = ui.add(Button::icon_only(Icon::Plus));
+                show_full_text_tooltip(ui, &queue_r, "Play Next");
+                if queue_r.clicked() {
                     app.send_command(AppCommand::QueueAddNext(item));
                 }
             });
@@ -244,6 +290,11 @@ pub fn show_offline_cache_view(app: &mut GlassTubeApp, ui: &mut Ui) {
                 stats.pinned_entries, stats.total_entries
             ));
             ui.spacer();
+            let open_folder_r = ui.add(Button::new("Open Folder").icon(Icon::Folder));
+            show_full_text_tooltip(ui, &open_folder_r, "Open offline downloads folder");
+            if open_folder_r.clicked() {
+                app.send_command(AppCommand::OpenOfflineCacheFolder);
+            }
             if ui.button("Refresh").clicked() {
                 app.send_command(AppCommand::LoadOfflineCache);
             }
@@ -274,6 +325,12 @@ pub fn show_offline_cache_view(app: &mut GlassTubeApp, ui: &mut Ui) {
                 shuffle: false,
             });
         }
+        if ui
+            .add(Button::new("Open Downloads Folder").icon(Icon::Folder))
+            .clicked()
+        {
+            app.send_command(AppCommand::OpenOfflineCacheFolder);
+        }
     });
     ui.space(8.0);
 
@@ -284,20 +341,58 @@ pub fn show_offline_cache_view(app: &mut GlassTubeApp, ui: &mut Ui) {
             }
             ui.horizontal(|ui| {
                 let item = entry.to_media_item();
-                let title_r = ui.button(&truncate_str(&entry.title, 36));
-                show_full_text_tooltip(ui, &title_r, &entry.title);
-                if title_r.clicked() {
+                let play_r = ui.add(Button::icon_only(Icon::Play));
+                show_full_text_tooltip(ui, &play_r, &format!("Play \"{}\"", entry.title));
+                if play_r.clicked() {
                     app.send_command(AppCommand::PlayTrack(item));
                 }
-                let artist_r = ui.caption(&truncate_str(&entry.artist, 22));
-                show_full_text_tooltip(ui, &artist_r, &entry.artist);
-                ui.spacer();
+
+                // Full-width track title, full artist/subtitle, and clickable local file link.
+                Fill::new().min(180.0).show(ui, |ui| {
+                    let avail_w = ui.available_width().max(180.0).floor();
+                    let title_r = ui.strong(&entry.title);
+                    show_full_text_tooltip(ui, &title_r, &entry.title);
+
+                    if !entry.artist.trim().is_empty() {
+                        let artist_r = ui.caption(&entry.artist);
+                        show_full_text_tooltip(ui, &artist_r, &entry.artist);
+                    }
+
+                    let path_budget = ((avail_w - 36.0) / 6.6).clamp(24.0, 140.0) as usize;
+                    let path_label = elide_path_middle(&entry.file_path, path_budget);
+                    let path_r =
+                        ui.add(Button::new(&path_label).icon(Icon::Folder).small().clear());
+                    show_full_text_tooltip(
+                        ui,
+                        &path_r,
+                        &format!("Show local file in folder:\n{}", entry.file_path),
+                    );
+                    if path_r.clicked() {
+                        app.send_command(AppCommand::RevealLocalFile(entry.file_path.clone()));
+                    }
+                });
+
                 let tag = if entry.pinned { "Pinned" } else { "Pre-cache" };
                 ui.caption(&format!(
-                    "{tag} · {:.1} MB",
+                    "{tag} · {} · {:.1} MB",
+                    entry.codec.label(),
                     entry.size_bytes as f64 / (1024.0 * 1024.0)
                 ));
-                if ui.add(Button::icon_only(Icon::Trash)).clicked() {
+                let reveal_r = ui.add(Button::icon_only(Icon::Folder));
+                show_full_text_tooltip(ui, &reveal_r, "Show file in folder");
+                if reveal_r.clicked() {
+                    app.send_command(AppCommand::RevealLocalFile(entry.file_path.clone()));
+                }
+                let copy_r = ui.add(Button::icon_only(Icon::Copy));
+                show_full_text_tooltip(ui, &copy_r, "Copy local file path");
+                if copy_r.clicked() {
+                    ui.ctx.copy_text(&entry.file_path);
+                    ui.ctx
+                        .toast(Some(Icon::Check), "Copied local file path to clipboard.");
+                }
+                let del_r = ui.add(Button::icon_only(Icon::Trash));
+                show_full_text_tooltip(ui, &del_r, "Remove from offline cache");
+                if del_r.clicked() {
                     app.send_command(AppCommand::RemoveOfflineEntry(entry.video_id.clone()));
                 }
             });

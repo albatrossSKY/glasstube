@@ -2,6 +2,15 @@
 
 All notable changes to **GlassTube** are documented in this file.
 
+## [0.3.4] — 2027-01-01
+
+### Improved
+- **Offline Cache & Downloads + Local Hi-Res Library UI (`gt-ui`, `gt-platform`, `gt-core`, `gt-app`)**:
+  - Removed aggressive 36/22-character truncation on cached and local track rows so full track titles and full artist/subtitle lines display cleanly across the available row width.
+  - Added direct local file access on every downloaded/local track: clickable local file path link, **Show in Folder** button (opens and selects the file in Windows Explorer / macOS Finder / Linux file manager), **Copy Path** button, and an **Open Folder** button in the Offline Cache header.
+
+---
+
 ## [0.3.3] — 2027-01-01
 
 ### Fixed

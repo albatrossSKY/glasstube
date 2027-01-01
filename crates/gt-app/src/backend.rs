@@ -63,6 +63,7 @@ pub(crate) struct BackendState {
     pub(crate) detail_cache: Arc<Mutex<HashMap<String, (Instant, DetailPage)>>>,
     pub(crate) store: Arc<dyn SessionStore>,
     pub(crate) auth_profile_dir: PathBuf,
+    pub(crate) offline_cache_dir: PathBuf,
     pub(crate) backend_name: String,
     pub(crate) current_session: Option<AuthSession>,
     pub(crate) cookie_sync_ticks: u32,
@@ -174,6 +175,7 @@ pub(crate) async fn run_backend_loop(cfg: BackendStartConfig) {
         .expect("failed spawning engine event bridge thread");
 
     let auth_profile_dir = paths.data_dir.join("auth_profile");
+    let offline_cache_dir = paths.offline_cache_dir();
 
     // Hydrate cached accounts from SQLite immediately so the signed-in header shows the user's
     // name and avatar right away (even offline or if Google temporarily rotates cookies).
@@ -372,6 +374,7 @@ pub(crate) async fn run_backend_loop(cfg: BackendStartConfig) {
         detail_cache,
         store,
         auth_profile_dir,
+        offline_cache_dir,
         backend_name,
         current_session: initial_session,
         cookie_sync_ticks: 0,

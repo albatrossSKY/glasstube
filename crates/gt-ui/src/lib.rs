@@ -45,7 +45,7 @@ use crate::backdrop::{apply_glass_studio_materials, paint_backdrop, rgb};
 use crate::context_menu::ContextMenuState;
 use crate::detail::PlaylistSort;
 use crate::immersive::ImmersiveTab;
-use crate::local_views::LibrarySection;
+pub use crate::local_views::LibrarySection;
 use crate::sound_lab::EqSubTab;
 use crate::visualizer_studio::VisualizerStudioState;
 

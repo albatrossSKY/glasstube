@@ -172,6 +172,10 @@ pub enum AppCommand {
     ClearUnpinnedOfflineCache,
     /// Refreshes offline cache entries & disk quota stats.
     LoadOfflineCache,
+    /// Opens the local offline downloads folder in the OS file manager (Explorer/Finder/xdg-open).
+    OpenOfflineCacheFolder,
+    /// Reveals and selects a specific local audio file in the OS file manager.
+    RevealLocalFile(String),
     /// Refreshes and evaluates all Smart Playlists against SQLite.
     LoadSmartPlaylists,
     /// Creates a new custom Smart Playlist.

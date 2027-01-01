@@ -6,6 +6,7 @@ use gt_core::{
 };
 use gt_integrations::{DEFAULT_RELEASE_REPO, RemoteServerHandle, check_github_release};
 use gt_platform::{parse_deep_link, register_url_scheme};
+use tracing::warn;
 
 use crate::backend::BackendState;
 use crate::companions::{build_control_bus_snapshot, child_is_alive, kill_child, spawn_companion};
@@ -268,6 +269,7 @@ impl BackendState {
             db,
             http,
             innertube,
+            offline_cache_dir,
             current_session,
             playback,
             os_media,
@@ -423,6 +425,34 @@ impl BackendState {
             }
             AppCommand::LoadOfflineCache => {
                 playback.load_offline_cache();
+            }
+            AppCommand::OpenOfflineCacheFolder => {
+                if let Err(err) = gt_platform::open_folder_in_file_manager(offline_cache_dir) {
+                    warn!("failed opening offline cache folder: {err}");
+                    emit(
+                        event_tx,
+                        waker,
+                        AppEvent::Toast {
+                            message: format!("Could not open offline folder: {err}"),
+                            is_error: true,
+                        },
+                    );
+                }
+            }
+            AppCommand::RevealLocalFile(path) => {
+                if let Err(err) =
+                    gt_platform::reveal_file_in_file_manager(std::path::Path::new(&path))
+                {
+                    warn!(path = %path, "failed revealing local file: {err}");
+                    emit(
+                        event_tx,
+                        waker,
+                        AppEvent::Toast {
+                            message: format!("Could not reveal local file: {err}"),
+                            is_error: true,
+                        },
+                    );
+                }
             }
             AppCommand::LoadSmartPlaylists => {
                 playback.load_smart_playlists();

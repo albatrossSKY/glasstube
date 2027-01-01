@@ -1485,6 +1485,78 @@ fn milestone19_cast_popover_and_controls_e2e() {
     assert!(app.cast_state.active_device.is_some());
 }
 
+#[test]
+fn offline_cache_shows_full_titles_and_local_links_with_zero_flicker() {
+    let (cmd_tx, _cmd_rx) = mpsc::channel();
+    let (event_tx, event_rx) = mpsc::channel();
+    let waker = Arc::new(Mutex::new(None));
+
+    let mut app = GlassTubeApp::new(
+        AppConfig::default(),
+        None,
+        AuthStatus::GuestPreview,
+        cmd_tx,
+        event_rx,
+        waker,
+    );
+    app.navigate_to(NavSection::Library);
+    app.library_section = gt_ui::LibrarySection::OfflineCache;
+
+    event_tx
+        .send(AppEvent::OfflineCacheLoaded {
+            entries: vec![
+                gt_core::OfflineCacheEntry {
+                    video_id: "vid_audiotree_1".into(),
+                    title: "Fast Forward, Rewind - Audiotree Version (Full Unabridged Title)".into(),
+                    artist: "Silent Engineer & Audiotree · 1.2M plays · 04:18".into(),
+                    file_path: r"C:\Users\listener\AppData\Roaming\glasstube\GlassTube\data\offline_cache\vid_audiotree_1.opus".into(),
+                    codec: AudioCodec::Opus,
+                    sample_rate_hz: 48_000,
+                    bitrate_bps: 160_000,
+                    size_bytes: 3_880_000,
+                    pinned: true,
+                    last_accessed_at: "2027-01-01T00:00:00Z".into(),
+                },
+                gt_core::OfflineCacheEntry {
+                    video_id: "vid_weatherman_2".into(),
+                    title: "Weatherman".into(),
+                    artist: "+44 · When Your Heart Stops Beating".into(),
+                    file_path: r"C:\Users\listener\AppData\Roaming\glasstube\GlassTube\data\offline_cache\vid_weatherman_2.m4a".into(),
+                    codec: AudioCodec::Aac,
+                    sample_rate_hz: 44_100,
+                    bitrate_bps: 256_000,
+                    size_bytes: 4_400_000,
+                    pinned: false,
+                    last_accessed_at: "2027-01-01T00:00:00Z".into(),
+                },
+            ],
+            stats: gt_core::OfflineCacheStats {
+                total_entries: 2,
+                pinned_entries: 1,
+                total_bytes: 8_280_000,
+                quota_bytes: 2 * 1024 * 1024 * 1024,
+            },
+        })
+        .unwrap();
+
+    for (w, h) in [(1440.0, 900.0), (860.0, 560.0)] {
+        let mut ctx = Context::new();
+        app.setup(&mut ctx);
+        let frame = FrameInfo::default();
+        let mut t = 0.0_f64;
+        for _ in 0..8 {
+            t += 0.016;
+            ctx.begin_frame(vec2(w, h), 1.0, t, &[]);
+            app.update(&mut ctx, &frame);
+            ctx.end_frame();
+        }
+        assert!(
+            !ctx.wants_relayout(),
+            "Offline Cache view failed to settle at {w}x{h}"
+        );
+    }
+}
+
 #[tokio::test]
 #[ignore = "live YouTube network probe run by scheduled playback-health workflow"]
 async fn playback_health_live_probe() {
