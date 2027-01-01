@@ -2,6 +2,18 @@
 
 All notable changes to **GlassTube** are documented in this file.
 
+## [0.3.8] — 2027-01-01
+
+### Fixed & Improved
+- **Equalizer & Sound Lab reliability + click-free live adjustments (`gt-dsp`, `gt-ui`, `gt-app`)**:
+  - Automatically disengage Bit-Perfect Mode (with a clear toast + in-card warning banner) whenever the user enables the Equalizer, selects an EQ preset, adjusts EQ/Live FX sliders, imports an APO profile, or activates Smooth Crossfade, preventing Bit-Perfect Mode from silently bypassing the Equalizer.
+  - Updated `StereoBiquad::update_coefficients` and `DspChain::update_state` to update Graphic & Parametric EQ filter coefficients in-place without clearing biquad delay lines, eliminating clicks/pops during live slider drags.
+  - Persisted Sound Lab profiles (`System Default` + active device) in SQLite and automatically restored them on startup so EQ and AutoMix preferences survive restarts.
+- **Smooth Crossfade enabled by default (`gt-core`)**:
+  - Changed default `AutoMixMode` to **Smooth Crossfade** (8-second equal-power transition) so GlassTube loads with smooth track-to-track crossfading enabled out of the box.
+
+---
+
 ## [0.3.7] — 2027-01-01
 
 ### Fixed & Improved

@@ -580,21 +580,47 @@ impl PlaybackController {
         });
     }
 
+    /// Restores the last saved Sound Lab state (EQ, Live FX, Smooth Crossfade) from SQLite on startup.
+    pub async fn load_startup_sound_lab(&mut self) {
+        if let Some(db) = &self.db
+            && let Ok(Some(mut saved)) = db.load_device_sound_profile("System Default").await
+        {
+            saved.sanitize();
+            // Respect the user's explicit config.toml bit_perfect setting if they haven't enabled EQ/FX,
+            // otherwise let active EQ/FX stay audible as saved.
+            if saved.has_active_dsp() {
+                saved.bit_perfect = false;
+            }
+            self.sound_lab = saved.clone();
+            self.engine
+                .send(EngineCommand::UpdateSoundLab(saved.clone()));
+            self.emit(AppEvent::SoundLabUpdated(saved));
+        } else {
+            // Emit initial default Sound Lab (with Smooth Crossfade enabled) so UI & engine stay synced.
+            let initial = self.sound_lab.clone();
+            self.engine
+                .send(EngineCommand::UpdateSoundLab(initial.clone()));
+            self.emit(AppEvent::SoundLabUpdated(initial));
+        }
+    }
+
     pub fn update_sound_lab(&mut self, mut state: SoundLabState) {
         state.sanitize();
         self.sound_lab = state.clone();
         self.engine
             .send(EngineCommand::UpdateSoundLab(state.clone()));
 
-        if self.auto_switch_device_eq
-            && let Some(db) = self.db.clone()
-        {
+        if let Some(db) = self.db.clone() {
             let dev_key = self
                 .active_device
                 .clone()
                 .unwrap_or_else(|| "System Default".to_string());
+            let save_device = self.auto_switch_device_eq && dev_key != "System Default";
             tokio::spawn(async move {
-                let _ = db.save_device_sound_profile(&dev_key, &state).await;
+                let _ = db.save_device_sound_profile("System Default", &state).await;
+                if save_device {
+                    let _ = db.save_device_sound_profile(&dev_key, &state).await;
+                }
             });
         }
     }
@@ -656,14 +682,14 @@ impl PlaybackController {
         match parse_apo_profile(name, text) {
             Ok(preset) => {
                 let count = preset.bands.len();
+                self.sound_lab.bit_perfect = false;
                 self.sound_lab.eq_enabled = true;
                 self.sound_lab.use_parametric = true;
                 self.sound_lab.eq_preamp_db = preset.preamp_db;
                 self.sound_lab.parametric_bands = preset.bands;
                 self.sound_lab.active_eq_preset = Some(preset.name.clone());
                 let updated = self.sound_lab.clone();
-                self.engine
-                    .send(EngineCommand::UpdateSoundLab(updated.clone()));
+                self.update_sound_lab(updated.clone());
                 self.emit(AppEvent::SoundLabUpdated(updated));
                 self.emit(AppEvent::Toast {
                     message: format!("Imported {count} Equalizer APO filters."),

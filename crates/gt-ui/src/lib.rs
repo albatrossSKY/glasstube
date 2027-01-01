@@ -1242,6 +1242,10 @@ impl GlassTubeApp {
                     }
                 }
                 AppEvent::SoundLabUpdated(state) => {
+                    if self.config.bit_perfect != state.bit_perfect {
+                        self.config.bit_perfect = state.bit_perfect;
+                        self.config_dirty = true;
+                    }
                     self.sound_lab = state;
                     self.apo_import_buf.clear();
                     ctx.request_relayout();

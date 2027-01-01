@@ -141,7 +141,7 @@ pub(crate) async fn run_backend_loop(cfg: BackendStartConfig) {
         Arc::new(Mutex::new(HashMap::new()));
     let backend_name = store.backend_name().to_string();
 
-    let (playback, channels) = PlaybackController::new(
+    let (mut playback, channels) = PlaybackController::new(
         http.clone(),
         tokio::runtime::Handle::current(),
         Arc::clone(&innertube),
@@ -158,6 +158,7 @@ pub(crate) async fn run_backend_loop(cfg: BackendStartConfig) {
         Arc::clone(&waker),
     )
     .expect("failed starting GlassTube playback controller");
+    playback.load_startup_sound_lab().await;
     let eng_rx = channels.engine_rx;
     let mut radio_rx = channels.radio_rx;
     let mut enrich_rx = channels.enrich_rx;

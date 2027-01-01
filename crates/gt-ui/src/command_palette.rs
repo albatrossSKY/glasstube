@@ -430,6 +430,8 @@ fn execute_action(app: &mut GlassTubeApp, action: PaletteAction) {
         PaletteAction::ApplyEqPreset(name) => {
             if let Some(p) = STUDIO_GRAPHIC_PRESETS.iter().find(|p| p.name == name) {
                 app.sound_lab.bit_perfect = false;
+                app.config.bit_perfect = false;
+                app.mark_config_dirty();
                 app.sound_lab.eq_enabled = true;
                 app.sound_lab.use_parametric = false;
                 app.sound_lab.active_eq_preset = Some(p.name.to_string());

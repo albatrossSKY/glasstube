@@ -6,6 +6,21 @@ use rust_glass::prelude::*;
 
 use crate::GlassTubeApp;
 
+/// Automatically disables Bit-Perfect Mode when the user explicitly engages Equalizer,
+/// Live Effects, or Smooth Crossfade so DSP changes are heard immediately instead of
+/// being silently bypassed.
+fn ensure_dsp_audible(app: &mut GlassTubeApp, ui: &mut Ui) {
+    if app.sound_lab.bit_perfect {
+        app.sound_lab.bit_perfect = false;
+        app.config.bit_perfect = false;
+        app.mark_config_dirty();
+        ui.ctx.toast(
+            Some(Icon::Sliders),
+            "Disabled Bit-Perfect Mode so Equalizer & Sound Lab effects apply.",
+        );
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum EqSubTab {
     #[default]
@@ -128,6 +143,7 @@ fn show_live_fx_card(app: &mut GlassTubeApp, ui: &mut Ui) {
                     app.push_sound_lab();
                 }
                 if ui.button("Slowed + Reverb").clicked() {
+                    ensure_dsp_audible(app, ui);
                     app.sound_lab.speed = 0.84;
                     app.sound_lab.pitch_semitones = 0.0;
                     app.sound_lab.preserve_pitch = false;
@@ -136,6 +152,7 @@ fn show_live_fx_card(app: &mut GlassTubeApp, ui: &mut Ui) {
                     app.push_sound_lab();
                 }
                 if ui.button("Sped Up / Nightcore").clicked() {
+                    ensure_dsp_audible(app, ui);
                     app.sound_lab.speed = 1.22;
                     app.sound_lab.pitch_semitones = 0.0;
                     app.sound_lab.preserve_pitch = false;
@@ -143,12 +160,14 @@ fn show_live_fx_card(app: &mut GlassTubeApp, ui: &mut Ui) {
                     app.push_sound_lab();
                 }
                 if ui.button("Warm Bass Club").clicked() {
+                    ensure_dsp_audible(app, ui);
                     app.sound_lab.speed = 1.0;
                     app.sound_lab.bass_boost_db = 5.5;
                     app.sound_lab.reverb_mix = 0.16;
                     app.push_sound_lab();
                 }
                 if ui.button("Karaoke (Vocal Cut)").clicked() {
+                    ensure_dsp_audible(app, ui);
                     app.sound_lab.vocal_remover = 0.90;
                     app.push_sound_lab();
                 }
@@ -303,6 +322,9 @@ fn show_live_fx_card(app: &mut GlassTubeApp, ui: &mut Ui) {
             });
 
             if changed {
+                if app.sound_lab.has_active_dsp() {
+                    ensure_dsp_audible(app, ui);
+                }
                 app.push_sound_lab();
             }
         },
@@ -324,6 +346,22 @@ fn show_equalizer_card(app: &mut GlassTubeApp, ui: &mut Ui) {
                 ui.caption(&format!("Active: {name}"));
             }
         });
+
+        if app.sound_lab.bit_perfect {
+            ui.space(6.0);
+            ui.card(|ui| {
+                ui.horizontal(|ui| {
+                    ui.strong("Bit-Perfect Mode is ON — Equalizer is currently bypassed.");
+                    ui.spacer();
+                    if ui.prominent_button("Turn Off Bit-Perfect").clicked() {
+                        app.sound_lab.bit_perfect = false;
+                        app.config.bit_perfect = false;
+                        app.mark_config_dirty();
+                        changed = true;
+                    }
+                });
+            });
+        }
 
         ui.space(8.0);
         // Live real-time EQ Frequency Response Curve (20 Hz -> 20 kHz)
@@ -532,6 +570,9 @@ fn show_equalizer_card(app: &mut GlassTubeApp, ui: &mut Ui) {
         }
 
         if changed {
+            if app.sound_lab.eq_enabled {
+                ensure_dsp_audible(app, ui);
+            }
             app.push_sound_lab();
         }
     });
@@ -583,6 +624,9 @@ fn show_automix_card(app: &mut GlassTubeApp, ui: &mut Ui) {
         }
 
         if changed {
+            if app.sound_lab.automix_mode != AutoMixMode::Off {
+                ensure_dsp_audible(app, ui);
+            }
             app.push_sound_lab();
         }
     });

@@ -71,8 +71,8 @@ pub struct EqPreset {
 /// Track-to-track transition mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum AutoMixMode {
-    #[default]
     Off,
+    #[default]
     Crossfade,
     DjBassSwap,
 }
@@ -172,8 +172,8 @@ impl Default for SoundLabState {
             bass_boost_db: 0.0,
             crossfeed: 0.0,
             vocal_remover: 0.0,
-            automix_mode: AutoMixMode::Off,
-            automix_seconds: 10,
+            automix_mode: AutoMixMode::Crossfade,
+            automix_seconds: 8,
             bit_perfect: false,
         }
     }

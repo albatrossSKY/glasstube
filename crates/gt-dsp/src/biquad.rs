@@ -127,6 +127,24 @@ impl StereoBiquad {
         self.z2_r = 0.0;
     }
 
+    /// Updates filter coefficients in-place while preserving `z1/z2` delay lines so live EQ
+    /// slider dragging transitions smoothly without clicks or pops.
+    pub fn update_coefficients(
+        &mut self,
+        kind: FilterKind,
+        sample_rate: f64,
+        freq_hz: f64,
+        gain_db: f64,
+        q: f64,
+    ) {
+        let next = Self::design(kind, sample_rate, freq_hz, gain_db, q);
+        self.b0 = next.b0;
+        self.b1 = next.b1;
+        self.b2 = next.b2;
+        self.a1 = next.a1;
+        self.a2 = next.a2;
+    }
+
     #[inline]
     pub fn process_stereo(&mut self, l: f32, r: f32) -> (f32, f32) {
         let xl = l as f64;

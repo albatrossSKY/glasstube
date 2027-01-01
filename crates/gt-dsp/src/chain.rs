@@ -86,12 +86,30 @@ impl DspChain {
         state.sanitize();
         let sr = self.sample_rate as f64;
 
-        self.eq_filters.clear();
         if state.eq_enabled {
             self.eq_preamp_gain = 10.0_f32.powf(state.eq_preamp_db / 20.0);
             if state.use_parametric {
-                for band in &state.parametric_bands {
-                    if band.enabled {
+                let active_bands: Vec<_> = state
+                    .parametric_bands
+                    .iter()
+                    .filter(|b| b.enabled)
+                    .collect();
+                if self.state.eq_enabled
+                    && self.state.use_parametric
+                    && self.eq_filters.len() == active_bands.len()
+                {
+                    for (filt, band) in self.eq_filters.iter_mut().zip(active_bands.iter()) {
+                        filt.update_coefficients(
+                            band.kind,
+                            sr,
+                            band.freq_hz as f64,
+                            band.gain_db as f64,
+                            band.q as f64,
+                        );
+                    }
+                } else {
+                    self.eq_filters.clear();
+                    for band in active_bands {
                         self.eq_filters.push(StereoBiquad::design(
                             band.kind,
                             sr,
@@ -102,36 +120,49 @@ impl DspChain {
                     }
                 }
             } else {
-                for (&freq, &gain) in GRAPHIC_10_FREQS_HZ
-                    .iter()
+                // Keep all 10 Graphic EQ filter slots persistent so live slider drags update
+                // coefficients smoothly without resetting delay lines.
+                if !self.state.eq_enabled
+                    || self.state.use_parametric
+                    || self.eq_filters.len() != GRAPHIC_10_FREQS_HZ.len()
+                {
+                    self.eq_filters = vec![StereoBiquad::bypass(); GRAPHIC_10_FREQS_HZ.len()];
+                }
+                for ((filt, &freq), &gain) in self
+                    .eq_filters
+                    .iter_mut()
+                    .zip(GRAPHIC_10_FREQS_HZ.iter())
                     .zip(state.graphic_10_gains.iter())
                 {
                     if gain.abs() >= 0.05 {
-                        self.eq_filters.push(StereoBiquad::design(
+                        filt.update_coefficients(
                             FilterKind::Peaking,
                             sr,
                             freq as f64,
                             gain as f64,
                             1.41,
-                        ));
+                        );
+                    } else {
+                        filt.update_coefficients(FilterKind::Peaking, sr, freq as f64, 0.0, 1.41);
                     }
                 }
             }
         } else {
+            self.eq_filters.clear();
             self.eq_preamp_gain = 1.0;
         }
 
-        self.bass_shelf = if state.bass_boost_db > 0.05 {
-            StereoBiquad::design(
+        if state.bass_boost_db > 0.05 {
+            self.bass_shelf.update_coefficients(
                 FilterKind::LowShelf,
                 sr,
                 105.0,
                 state.bass_boost_db as f64,
                 0.71,
-            )
+            );
         } else {
-            StereoBiquad::bypass()
-        };
+            self.bass_shelf = StereoBiquad::bypass();
+        }
 
         self.reverb.set_params(state.reverb_mix, state.reverb_room);
         self.state = state;
@@ -343,5 +374,38 @@ mod tests {
         chain.process_interleaved(&mut buf);
         let tail_energy: f32 = buf[3000 * 2..].iter().map(|s| s.abs()).sum();
         assert!(tail_energy > 0.1, "expected non-zero reverb decay tail");
+    }
+
+    #[test]
+    fn graphic_eq_boosts_target_band_and_defaults_to_smooth_crossfade() {
+        let mut state = SoundLabState::default();
+        assert_eq!(state.automix_mode, gt_core::AutoMixMode::Crossfade);
+
+        // +10 dB at 1 kHz (band index 5) should substantially amplify a 1 kHz sine tone.
+        state.eq_enabled = true;
+        state.graphic_10_gains[5] = 10.0;
+
+        let mut chain = DspChain::new(48_000, state.clone());
+        let mut buf = vec![0.0f32; 4800 * 2];
+        for i in 0..4800 {
+            let s = (2.0 * std::f32::consts::PI * 1000.0 * i as f32 / 48_000.0).sin() * 0.15;
+            buf[i * 2] = s;
+            buf[i * 2 + 1] = s;
+        }
+        let rms_in: f32 =
+            (buf[2400 * 2..].iter().map(|x| x * x).sum::<f32>() / (2400.0 * 2.0)).sqrt();
+        chain.process_interleaved(&mut buf);
+        let rms_out: f32 =
+            (buf[2400 * 2..].iter().map(|x| x * x).sum::<f32>() / (2400.0 * 2.0)).sqrt();
+        assert!(
+            rms_out > rms_in * 2.5,
+            "expected +10 dB 1 kHz EQ boost (rms_in={rms_in:.4}, rms_out={rms_out:.4})"
+        );
+
+        // Live in-place slider update must stay finite and smooth.
+        state.graphic_10_gains[5] = -10.0;
+        chain.update_state(state);
+        chain.process_interleaved(&mut buf);
+        assert!(buf.iter().all(|s| s.is_finite()));
     }
 }
