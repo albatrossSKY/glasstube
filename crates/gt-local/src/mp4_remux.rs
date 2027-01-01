@@ -143,7 +143,11 @@ fn sanitize_filename_component(raw: &str) -> String {
             last_space = false;
         }
     }
-    out.trim_matches([' ', '.']).to_string()
+    let mut clean = out.trim_matches([' ', '.']).to_string();
+    while clean.contains("..") {
+        clean = clean.replace("..", ".");
+    }
+    clean.trim_matches([' ', '.']).to_string()
 }
 
 /// Returns `true` if `data` is an ISO BMFF fragmented MP4 (such as YouTube DASH `ftypdash`).

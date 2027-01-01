@@ -47,31 +47,70 @@ pub fn classify_playback_error(raw: &str) -> (&'static str, &'static str) {
 /// Strips query strings, tokens, cookies, PINs, or signed URLs from arbitrary diagnostic text.
 pub fn redact_sensitive_text(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
+    let mut redact_next = false;
     for word in input.split_whitespace() {
         if !out.is_empty() {
             out.push(' ');
         }
         if word.starts_with("http://") || word.starts_with("https://") {
+            redact_next = false;
             let base = word.split('?').next().unwrap_or(word);
             out.push_str(base);
             if word.contains('?') {
                 out.push_str("?<redacted>");
             }
-        } else {
-            let lower = word.to_ascii_lowercase();
-            if lower.contains("sapisid")
-                || lower.contains("cookie=")
-                || lower.contains("pin=")
-                || lower.contains("authorization:")
-                || lower.contains("token=")
-            {
-                out.push_str("<redacted>");
-            } else {
-                out.push_str(word);
-            }
+            continue;
         }
+
+        let lower = word.to_ascii_lowercase();
+        let triggers_next = matches!(
+            lower.trim_end_matches(':'),
+            "authorization" | "bearer" | "cookie" | "set-cookie" | "x-goog-authuser"
+        ) || lower.starts_with("sapisidhash")
+            || lower.starts_with("sapisid1phash")
+            || lower.starts_with("sapisid3phash");
+
+        let is_sensitive_token = redact_next
+            || triggers_next
+            || lower.contains("sapisid")
+            || lower.contains("papisid")
+            || lower.contains("apisid")
+            || lower.contains("psidts")
+            || lower.contains("psidcc")
+            || lower.contains("sidcc")
+            || lower.starts_with("sid=")
+            || lower.starts_with("hsid=")
+            || lower.starts_with("ssid=")
+            || lower.contains("cookie=")
+            || lower.contains("pin=")
+            || lower.contains("token=")
+            || lower.contains("secret=")
+            || lower.contains("password=")
+            || lower.contains("api_key=")
+            || lower.contains("apikey=")
+            || looks_like_sapisidhash_value(&lower);
+
+        if is_sensitive_token {
+            out.push_str("<redacted>");
+        } else {
+            out.push_str(word);
+        }
+
+        // Continue redacting chained cookie pairs (`a=1; b=2;`) or auth scheme + value pairs.
+        redact_next = triggers_next || (is_sensitive_token && word.ends_with(';'));
     }
     out
+}
+
+fn looks_like_sapisidhash_value(lower: &str) -> bool {
+    let trimmed = lower.trim_end_matches([',', ';']);
+    if let Some((ts, hash)) = trimmed.split_once('_') {
+        return ts.len() >= 9
+            && ts.chars().all(|c| c.is_ascii_digit())
+            && hash.len() >= 32
+            && hash.chars().all(|c| c.is_ascii_hexdigit());
+    }
+    false
 }
 
 /// Formats an anonymized, privacy-safe diagnostics summary suitable for clipboard / bug reports.

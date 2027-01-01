@@ -52,6 +52,21 @@ impl VisualizerEngine {
         Self::with_backend(Backend::Cpu(CpuVisualizerBackend::new()))
     }
 
+    /// Creates a software-fallback engine, preferring a `wgpu` software adapter (WARP/lavapipe)
+    /// and falling back deterministically to the pure-CPU renderer when unavailable.
+    pub fn new_fallback_gpu_or_cpu() -> Self {
+        let backend = match GpuVisualizerBackend::try_new_with_fallback(true) {
+            Some(gpu) => Backend::Gpu(Box::new(gpu)),
+            None => Backend::Cpu(CpuVisualizerBackend::new()),
+        };
+        Self::with_backend(backend)
+    }
+
+    /// Returns `true` if the active visualizer backend is running on `wgpu` (hardware or software GPU).
+    pub fn is_gpu_backend(&self) -> bool {
+        matches!(self.backend, Backend::Gpu(_))
+    }
+
     fn with_backend(backend: Backend) -> Self {
         let preset_index = 0;
         let params = BUILTIN_PRESETS[preset_index].default_params;

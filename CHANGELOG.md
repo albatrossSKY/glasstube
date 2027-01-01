@@ -2,6 +2,20 @@
 
 All notable changes to **GlassTube** are documented in this file.
 
+## [0.5.4] — 2027-01-01
+
+### Hardened (Milestone 25 — Cross-Platform Testing Matrix & Automated Security Checks)
+- **Cross-Platform Testing Matrix (`gt-tests/tests/cross_platform.rs`, `gt-visualizer`, `.github/workflows/ci.yml`)**:
+  - Upgraded `gt-visualizer` to a **3-tier GPU fallback cascade** (`Hardware wgpu GPU → Software wgpu Adapter [WARP / lavapipe] → Deterministic CPU Fallback`) via `GpuVisualizerBackend::try_new_with_fallback` and `VisualizerEngine::new_fallback_gpu_or_cpu`.
+  - Added the dedicated **`cross_platform`** integration suite verified across `windows-latest`, `ubuntu-latest`, and `macos-15` in CI covering all 5 pillars: live `AudioEngine` playback & hardware device switching/fallback, `hyper` 1.x Cast proxy + DLNA/Chromecast/AirPlay protocol execution, transactional auth rotation & multi-account cleanup, 3-tier GPU/CPU visualizer + 4-mode `GpuQualityMode` UI rendering, and OS paths/deep-links/RGBA icons/single-instance IPC.
+  - Updated CI macOS runner from retired `macos-14` to `macos-15`.
+- **Automated Security Auditing, License Policy, Secret Scanning & Parser Fuzzing (`deny.toml`, `.gitleaks.toml`, `.github/workflows/security.yml`, `gt-tests/tests/security_fuzz.rs`)**:
+  - Added `.github/workflows/security.yml` (push, PR, and weekly Monday schedule) executing **`cargo-audit`** (RustSec advisories), **`cargo-deny`** (strict OSI permissive license allowlist + crates.io source enforcement via `deny.toml`), **`gitleaks`** (full git history secret scanning with custom YouTube `SAPISID`/`SIDCC` & signing-cert rules via `.gitleaks.toml`), and the **`security_fuzz`** adversarial parser suite.
+  - Added deterministic seeded fuzz & property tests in `gt-tests/tests/security_fuzz.rs` hammering 14+ untrusted-input boundaries (fMP4 remuxer, offline validator, RFC 9110 Range, UPnP/DLNA/SSDP XML, CastV2 protobuf, AirPlay headers, cookie/Set-Cookie parsers, InnerTube JSON/HTML, resolver, LRC/SponsorBlock/chapters, APO EQ, Discord IPC, and filename sanitization).
+  - **Fixed 3 real security edge cases uncovered by fuzzing**: enforced strict RFC 6265 control-char/token validation on `Set-Cookie` names in `gt-auth/src/sapisid.rs`, collapsed interior `..` sequences in `build_safe_audio_filename` (`gt-local/src/mp4_remux.rs`), and hardened `redact_sensitive_text` (`gt-core/src/diagnostics.rs`) to redact `__Secure-3PAPISID`, `SAPISIDHASH` token values, `Bearer`, and chained `Cookie:` headers.
+
+---
+
 ## [0.5.3] — 2027-01-01
 
 ### Hardened (Milestone 24 — Bit-Perfect Verification & Offline Library Reliability)

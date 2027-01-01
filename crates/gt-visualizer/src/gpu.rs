@@ -110,19 +110,35 @@ pub struct GpuVisualizerBackend {
 
 impl GpuVisualizerBackend {
     /// Attempts to initialize a headless `wgpu` device & compile `shader.wgsl`.
-    /// Returns `None` gracefully on machines without a hardware/software GPU adapter.
+    /// Tries a hardware GPU adapter first, then a software `wgpu` fallback adapter (WARP /
+    /// lavapipe / llvmpipe) before returning `None` gracefully so the engine falls back to CPU.
     pub fn try_new() -> Option<Self> {
+        Self::try_new_with_fallback(false).or_else(|| {
+            tracing::warn!(
+                "gt-visualizer: no hardware GPU adapter available; attempting software wgpu fallback adapter"
+            );
+            Self::try_new_with_fallback(true)
+        })
+    }
+
+    /// Initializes a headless `wgpu` backend explicitly selecting either a hardware adapter
+    /// (`force_fallback = false`) or software fallback adapter (`force_fallback = true`).
+    pub fn try_new_with_fallback(force_fallback: bool) -> Option<Self> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
             compatible_surface: None,
-            force_fallback_adapter: false,
+            force_fallback_adapter: force_fallback,
             ..Default::default()
         }))
         .ok()?;
 
         let info = adapter.get_info();
-        let adapter_label = format!("GPU · {} ({:?})", info.name, info.backend);
+        let adapter_label = if force_fallback || info.device_type == wgpu::DeviceType::Cpu {
+            format!("Software GPU · {} ({:?})", info.name, info.backend)
+        } else {
+            format!("GPU · {} ({:?})", info.name, info.backend)
+        };
 
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("gt-visualizer-device"),

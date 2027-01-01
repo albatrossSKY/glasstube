@@ -1,0 +1,38 @@
+# GlassTube Gitleaks Secret Scanning Policy (Milestone 25)
+title = "GlassTube Secret Scanning Rules"
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "glasstube-youtube-sapisid-cookie"
+description = "Potential live YouTube / Google SAPISID or __Secure-3PAPISID authentication cookie"
+regex = '''(?i)(?:__Secure-3PAPISID|__Secure-1PAPISID|SAPISID)\s*[=:]\s*["']?[A-Za-z0-9/_-]{24,}["']?'''
+tags = ["auth", "youtube", "cookie"]
+
+[[rules]]
+id = "glasstube-youtube-sidcc-cookie"
+description = "Potential live YouTube rotating SIDCC / PSIDTS session cookie"
+regex = '''(?i)(?:__Secure-1PSIDCC|__Secure-3PSIDCC|__Secure-1PSIDTS|__Secure-3PSIDTS)\s*[=:]\s*["']?[A-Za-z0-9/_-]{32,}["']?'''
+tags = ["auth", "youtube", "cookie"]
+
+[[rules]]
+id = "glasstube-codesign-pfx-secret"
+description = "Potential base64-encoded code-signing certificate payload"
+regex = '''(?i)(?:WINDOWS_CERT_PFX_BASE64|APPLE_CERT_P12_BASE64)\s*=\s*["']?[A-Za-z0-9+/=]{64,}["']?'''
+tags = ["signing", "certificate"]
+
+[allowlist]
+description = "Allow synthetic deterministic test fixtures, lockfiles, and screenshot assets"
+paths = [
+    '''^Cargo\.lock$''',
+    '''^docs/screenshots/''',
+    '''^packaging/icons/''',
+    '''^crates/gt-tests/tests/''',
+    '''^crates/gt-auth/src/''',
+    '''^crates/gt-core/src/diagnostics\.rs$''',
+    '''^crates/gt-integrations/src/''',
+]
+regexes = [
+    '''(?i)(?:fake|dummy|test|mock|example|placeholder|synthetic)[_-]?(?:sapisid|token|secret|key|cookie)''',
+]

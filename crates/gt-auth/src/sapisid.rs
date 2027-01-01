@@ -151,7 +151,7 @@ pub fn apply_set_cookie_headers(session: &mut AuthSession, headers: &HeaderMap) 
         let Ok(s) = raw.to_str() else {
             continue;
         };
-        if s.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+        if s.chars().any(|c| c.is_control()) {
             continue;
         }
         let first_pair = s.split(';').next().unwrap_or_default().trim();
@@ -160,7 +160,11 @@ pub fn apply_set_cookie_headers(session: &mut AuthSession, headers: &HeaderMap) 
         };
         let name = name.trim();
         let value = value.trim();
-        if name.is_empty() {
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|b| b > 0x20 && b < 0x7F && !matches!(b, b';' | b',' | b'=' | b'"' | b'\\'))
+        {
             continue;
         }
 

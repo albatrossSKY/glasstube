@@ -7,6 +7,7 @@
 **A 100% pure-Rust, cross-platform native desktop client for YouTube Music with an optical Liquid Glass GPU interface, Advanced Playlist Intelligence, Local-First Music Discovery, and a WGSL Generative Visualizer Studio.**
 
 [![CI](https://github.com/albatrossSKY/glasstube/actions/workflows/ci.yml/badge.svg)](https://github.com/albatrossSKY/glasstube/actions/workflows/ci.yml)
+[![Security](https://github.com/albatrossSKY/glasstube/actions/workflows/security.yml/badge.svg)](https://github.com/albatrossSKY/glasstube/actions/workflows/security.yml)
 [![Release](https://img.shields.io/github/v/release/albatrossSKY/glasstube?display_name=tag&color=e53935)](https://github.com/albatrossSKY/glasstube/releases)
 [![Rust](https://img.shields.io/badge/Rust-100%25%20Pure%20Rust-orange?logo=rust)](https://www.rust-lang.org/)
 [![Platforms](https://img.shields.io/badge/Platforms-Windows%20%7C%20Linux%20%7C%20macOS-blue)](https://github.com/albatrossSKY/glasstube/releases)
@@ -22,7 +23,12 @@
 
 ---
 
-## What's New in v0.5.3
+## What's New in v0.5.4
+
+- **Cross-Platform Verification Suite & 3-Tier GPU Fallback (`gt-visualizer`, `gt-tests`, CI)**: Added a 3-tier visualizer fallback (`Hardware GPU → Software wgpu [WARP / lavapipe] → CPU Fallback`) and a dedicated **`cross_platform`** test matrix verified on Windows, Linux, and macOS (`macos-15`) covering playback, device switching, casting, authentication, GPU fallback, icons, deep links, and single-instance IPC.
+- **Automated Security Pipeline & Adversarial Parser Fuzzing (`security.yml`, `deny.toml`, `.gitleaks.toml`, `security_fuzz.rs`)**: Added continuous & weekly **`cargo-audit`** (RustSec), **`cargo-deny`** (strict OSI license & crates.io policy), **`gitleaks`** secret scanning, and deterministic fuzz/property tests across 14+ untrusted-input parsers — catching and fixing RFC 6265 `Set-Cookie` token validation, interior `..` filename sanitization, and `__Secure-3PAPISID`/`SAPISIDHASH` diagnostic redaction.
+
+## Highlights from v0.5.3
 
 - **Bit-Perfect Signal Path Verification (`gt-output`, `gt-audio`, `gt-dsp`)**: Mathematically verified IEEE-754 bit-exact (`to_bits()`) and `i16`/`i32` PCM preservation across `44.1 / 48 / 88.2 / 96 / 192 kHz` with automatic post-probe DAC sample-rate re-locking, live Signal Path telemetry (`output_sample_rate_hz`, `output_sample_format`, `output_channels`, `resampling_active`, `dsp_bypassed`), and honest mono-downmix detection.
 - **Offline Library Self-Healing & SQLite Recovery (`gt-local`, `gt-db`, `gt-app`)**: Enforced transfer-completeness and audio container magic-byte validation to block interrupted downloads and HTML error pages, added normalized `(artist, title)` duplicate detection, wired automatic startup `.part`/corrupt-file cache auditing, and added `PRAGMA integrity_check` + atomic `VACUUM INTO` hot `.bak` snapshots with automatic corruption quarantine & recovery (`Database::open_with_recovery`).
