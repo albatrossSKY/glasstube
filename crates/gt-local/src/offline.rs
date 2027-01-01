@@ -103,10 +103,16 @@ impl OfflineCacheManager {
             return Err(err);
         }
 
-        // Fetch optional cover art in parallel/short timeout so downloaded files have real album art.
-        let cover_art = match thumbnail_url {
-            Some(url) if !url.trim().is_empty() => self.fetch_cover_art(url).await,
-            _ => None,
+        // Fetch optional cover art (falling back to YouTube thumbnail for googlevideo streams)
+        // so downloaded files always include embedded album artwork.
+        let cover_art = if let Some(url) = thumbnail_url.filter(|u| !u.trim().is_empty()) {
+            self.fetch_cover_art(url).await
+        } else if stream.url.contains("googlevideo.com") {
+            let fallback_thumb =
+                format!("https://i.ytimg.com/vi/{}/hqdefault.jpg", stream.video_id);
+            self.fetch_cover_art(&fallback_thumb).await
+        } else {
+            None
         };
         let tags = AudioTagMetadata {
             title: title.trim().to_string(),
@@ -276,10 +282,11 @@ impl OfflineCacheManager {
             return Ok(None);
         }
 
-        let cover_art = match thumbnail_url {
-            Some(url) if !url.trim().is_empty() => self.fetch_cover_art(url).await,
-            _ => None,
-        };
+        let fallback_thumb = format!("https://i.ytimg.com/vi/{}/hqdefault.jpg", entry.video_id);
+        let art_url = thumbnail_url
+            .filter(|u| !u.trim().is_empty())
+            .unwrap_or(&fallback_thumb);
+        let cover_art = self.fetch_cover_art(art_url).await;
         let tags = AudioTagMetadata {
             title: entry.title.trim().to_string(),
             artist: if clean_artist.is_empty() {

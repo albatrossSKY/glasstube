@@ -275,6 +275,7 @@ pub(crate) async fn run_backend_loop(cfg: BackendStartConfig) {
     if check_updates_startup {
         let _ = cmd_tx_internal.send(AppCommand::CheckForUpdates);
     }
+    let _ = cmd_tx_internal.send(AppCommand::LoadOfflineCache);
 
     // Native OS Media Controls, Discord RPC, Scrobbler & Jam Rooms.
     let (os_media, os_media_rx) = OsMediaController::start();

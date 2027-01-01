@@ -2,6 +2,15 @@
 
 All notable changes to **GlassTube** are documented in this file.
 
+## [0.3.6] — 2027-01-01
+
+### Added
+- **One-click Download button on every song row (`gt-ui`, `gt-app`)**:
+  - Added a `Download` (`Icon::Download`) button right next to `+` (Play Next) and `♥` (Like) on Home screen song tiles, Album & Playlist track lists, Search results, and Library Songs.
+  - Shows a prominent checkmark (`Icon::Check`) for already-downloaded tracks (clicking jumps straight to **Library -> Offline Cache**), embeds the Album title automatically when downloading from an Album page, and loads/upgrades cached tracks automatically on app startup.
+
+---
+
 ## [0.3.5] — 2027-01-01
 
 ### Fixed

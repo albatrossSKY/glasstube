@@ -375,14 +375,20 @@ fn show_track_tile(
     let tile_resp = ui.allocate_response(vec2(tile_w, tile_h), Sense::Click);
     let r = tile_resp.rect;
 
+    let has_download_btn = item.kind.is_playable()
+        && item
+            .video_id
+            .as_deref()
+            .is_some_and(|vid| !vid.starts_with("local:"));
     let has_queue_btn = item.kind.is_playable() && item.video_id.is_some();
     let has_like_btn = item.video_id.is_some() && app.is_signed_in();
-    let btn_count = usize::from(has_queue_btn) + usize::from(has_like_btn);
+    let btn_count =
+        usize::from(has_download_btn) + usize::from(has_queue_btn) + usize::from(has_like_btn);
     let btn_size = (ui.ctx.theme.control_height * 0.80).round();
-    let actions_w = match btn_count {
-        0 => 0.0,
-        1 => btn_size + 4.0,
-        _ => btn_size * 2.0 + 12.0,
+    let actions_w = if btn_count == 0 {
+        0.0
+    } else {
+        btn_size * btn_count as f32 + (btn_count.saturating_sub(1) as f32) * 8.0 + 4.0
     };
     let actions_rect = rect(
         (r.max.x - pad_x - actions_w).max(r.min.x),
@@ -663,9 +669,70 @@ fn show_track_tile(
         }
     }
 
-    // Compact right-hand action buttons (`+` Play Next, `♥` Like)
+    // Compact right-hand action buttons (`↓` Download, `+` Play Next, `♥` Like)
     if actions_w > 0.0 {
         ui.row_in_rect(tile_resp.id.with("acts"), actions_rect, |ui| {
+            if has_download_btn && let Some(vid) = &item.video_id {
+                let is_downloaded = app
+                    .offline_entries
+                    .iter()
+                    .any(|e| e.video_id == *vid && e.pinned);
+                let dl_btn = if is_downloaded {
+                    Button::icon_only(Icon::Check).small().prominent()
+                } else {
+                    Button::icon_only(Icon::Download).small().clear()
+                };
+                let d_r = ui.add(dl_btn);
+                ui.ctx.access_label(
+                    d_r.id,
+                    if is_downloaded {
+                        "Downloaded Offline"
+                    } else {
+                        "Download Offline"
+                    },
+                );
+                show_full_text_tooltip(
+                    ui,
+                    &d_r,
+                    if is_downloaded {
+                        "Downloaded offline (click to view in Offline Cache)"
+                    } else {
+                        "Download for offline playback"
+                    },
+                );
+                if d_r.clicked() {
+                    if is_downloaded {
+                        app.navigate_to(gt_core::NavSection::Library);
+                        app.library_section = crate::LibrarySection::OfflineCache;
+                        app.send_command(AppCommand::LoadOfflineCache);
+                    } else {
+                        let mut dl_item = item.clone();
+                        if track_number.is_some()
+                            && let Some(detail) = app.detail_stack.last()
+                            && detail.header.kind == MediaKind::Album
+                        {
+                            let alb = detail.header.title.trim();
+                            if !alb.is_empty()
+                                && !dl_item
+                                    .subtitle
+                                    .to_ascii_lowercase()
+                                    .contains(&alb.to_ascii_lowercase())
+                            {
+                                if dl_item.subtitle.trim().is_empty() {
+                                    dl_item.subtitle = alb.to_string();
+                                } else {
+                                    dl_item.subtitle = format!("{} · {alb}", dl_item.subtitle);
+                                }
+                            }
+                        }
+                        ui.ctx.toast(
+                            Some(Icon::Download),
+                            format!("Downloading \"{}\"…", dl_item.title),
+                        );
+                        app.send_command(AppCommand::CacheTrackOffline(dl_item));
+                    }
+                }
+            }
             if has_queue_btn {
                 let q_r = ui.add(Button::icon_only(Icon::Plus).small().clear());
                 ui.ctx.access_label(q_r.id, "Play Next");
