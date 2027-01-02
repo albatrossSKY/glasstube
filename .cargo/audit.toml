@@ -1,0 +1,18 @@
+# GlassTube cargo-audit configuration (synchronized with deny.toml)
+[advisories]
+ignore = [
+    # Transitive upstream-pinned advisories with no compatible patch release yet:
+    "RUSTSEC-2023-0071", # rsa 0.9 (unused transitive dep)
+    "RUSTSEC-2026-0459", # libsqlite3-sys 0.30.1 pinned by sqlx-sqlite 0.8.6
+    "RUSTSEC-2026-0724", # zbus 4.4.0 pinned by Linux D-Bus tray/media crates
+    "RUSTSEC-2026-0740", # zbus 4.4.0 pinned by Linux D-Bus tray/media crates
+    "RUSTSEC-2026-0741", # zvariant 4.x/5.x pinned by Linux D-Bus crates
+    "RUSTSEC-2026-0752", # zbus 4.4.0 pinned by Linux D-Bus crates
+    # Informational unmaintained notices (no CVEs):
+    "RUSTSEC-2024-0436", # paste
+    "RUSTSEC-2026-0192", # ttf-parser
+    "RUSTSEC-2026-0370", # zvariant
+    "RUSTSEC-2026-0371", # zbus_names
+    "RUSTSEC-2026-0372", # zvariant_derive
+    "RUSTSEC-2026-0543", # chrono
+]

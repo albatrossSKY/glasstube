@@ -5,8 +5,9 @@ use crate::{
     LocalTrack, LyricsDocument, MediaItem, MediaMode, OfflineCacheEntry, OfflineCacheStats,
     PlaybackSnapshot, PlaylistIntelligenceConfig, PlaylistIntelligencePreview, PlaylistPrivacy,
     QueueState, RecapPeriod, RecapReport, SearchFilter, SearchPage, Shelf, SmartPlaylist,
-    SmartPlaylistRule, SoundLabState, SponsorSegment, TrackAnalysis, TrackChapter, TrackComment,
-    TrackOverride, UpdateInfo, VideoFramePayload, VideoVariant, WakeAlarm,
+    SmartPlaylistRule, SoundLabState, SponsorSegment, SystemDiagnosticsSnapshot, TrackAnalysis,
+    TrackChapter, TrackComment, TrackOverride, UpdateInfo, VideoFramePayload, VideoVariant,
+    WakeAlarm,
 };
 
 /// Commands sent from the `rust-glass` UI thread to the background Tokio runtime.
@@ -274,9 +275,11 @@ pub enum AppCommand {
         pin: String,
     },
 
-    // --- Milestone 17: Playback Health Check & Diagnostics ---
+    // --- Milestone 17 & 26: Playback Health Check & System Diagnostic Dashboard ---
     /// Resolves a real public YouTube audio stream and probes its HTTP range + container header.
     RunPlaybackHealthCheck,
+    /// Collects a full cross-subsystem diagnostic snapshot (Audio, Devices, Resolver, Casting, SQLite/Storage, Auth).
+    RefreshDiagnostics,
 
     // --- Milestone 18: Wake-Up Alarm ---
     LoadAlarms,
@@ -521,4 +524,7 @@ pub enum AppEvent {
     // --- Milestone 21 Events ---
     DiscoveryHubLoaded(Box<DiscoveryHubData>),
     GenreExplorationLoaded(GenreExplorationResult),
+
+    // --- Milestone 26 Events ---
+    DiagnosticsSnapshot(Box<SystemDiagnosticsSnapshot>),
 }

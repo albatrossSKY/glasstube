@@ -212,9 +212,11 @@ pub struct GlassTubeApp {
     pub remote_status: RemoteServerStatus,
     pub remote_port_buf: String,
 
-    // Milestone 17: Playback Health Check & Anonymized Diagnostics
+    // Milestone 17 & 26: Playback Health Check & System Diagnostic Dashboard
     pub playback_health: Option<PlaybackHealthReport>,
     pub playback_health_loading: bool,
+    pub system_diagnostics: Option<gt_core::SystemDiagnosticsSnapshot>,
+    pub diagnostics_loading: bool,
     pub last_playback_error: Option<String>,
     pub playback_error_dismissed: bool,
 
@@ -395,6 +397,8 @@ impl GlassTubeApp {
             remote_port_buf,
             playback_health: None,
             playback_health_loading: false,
+            system_diagnostics: None,
+            diagnostics_loading: false,
             last_playback_error: None,
             playback_error_dismissed: false,
             alarms: Vec::new(),
@@ -428,8 +432,21 @@ impl GlassTubeApp {
         }
     }
 
-    /// Top inset reserved for the seamless custom Liquid Glass title bar (when active on Windows).
+    /// Builds an anonymized, privacy-safe diagnostics summary (including all 6 subsystems
+    /// when a `SystemDiagnosticsSnapshot` is loaded) suitable for clipboard / bug reports.
     pub(crate) fn build_anonymized_diagnostics(&self) -> String {
+        if let Some(snap) = &self.system_diagnostics {
+            return gt_core::format_system_diagnostics_report(
+                env!("CARGO_PKG_VERSION"),
+                snap,
+                self.config.audio_quality.label(),
+                self.config.hybrid_flac_matching,
+                self.config.sponsorblock_enabled,
+                self.config.remote_enabled,
+                self.last_playback_error.as_deref(),
+                self.playback_health.as_ref(),
+            );
+        }
         let auth_summary = match &self.auth_status {
             AuthStatus::SignedIn { accounts, .. } => {
                 format!("Signed In ({} account(s))", accounts.len().max(1))
@@ -651,7 +668,13 @@ impl GlassTubeApp {
                     self.request_playlist_intelligence_preview();
                 }
             }
-            NavSection::Visualizer | NavSection::Settings => {}
+            NavSection::Visualizer => {}
+            NavSection::Settings => {
+                if self.system_diagnostics.is_none() && !self.diagnostics_loading {
+                    self.diagnostics_loading = true;
+                    self.send_command(AppCommand::RefreshDiagnostics);
+                }
+            }
         }
     }
 
@@ -1440,6 +1463,23 @@ impl GlassTubeApp {
                     self.genre_loading = false;
                     self.active_discovery_genre = result.genre.clone();
                     self.genre_exploration = Some(result);
+                    ctx.request_relayout();
+                }
+                AppEvent::DiagnosticsSnapshot(mut snap) => {
+                    self.diagnostics_loading = false;
+                    if snap.gpu_quality_mode.is_empty() {
+                        snap.gpu_quality_mode = self.config.gpu_quality.label().to_string();
+                    }
+                    if snap.visualizer_backend.is_empty() {
+                        let (label, gpu) = self.visualizer_studio.backend_diagnostics();
+                        snap.visualizer_backend = label;
+                        snap.visualizer_gpu_accelerated = gpu;
+                    }
+                    if snap.artwork_texture_count == 0 {
+                        snap.artwork_texture_count = self.artwork.cached_texture_count();
+                        snap.artwork_texture_bytes = self.artwork.cached_texture_bytes();
+                    }
+                    self.system_diagnostics = Some(*snap);
                     ctx.request_relayout();
                 }
             }

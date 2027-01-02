@@ -1,4 +1,71 @@
+use serde::{Deserialize, Serialize};
+
 use crate::PlaybackHealthReport;
+
+/// Per-client health counters for the multi-client YouTube InnerTube resolver chain.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolverClientDiag {
+    pub client_name: String,
+    pub attempts: u64,
+    pub successes: u64,
+    pub failures: u64,
+    pub consecutive_failures: u32,
+    pub cooldown_remaining_secs: u64,
+}
+
+/// Comprehensive cross-subsystem diagnostic snapshot displayed in the Settings Diagnostic Dashboard
+/// and exported (anonymized) via **Copy Diagnostics**.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SystemDiagnosticsSnapshot {
+    pub captured_at_utc: String,
+    // --- Audio & Signal Path ---
+    pub playback_status: String,
+    pub source_codec: String,
+    pub source_sample_rate_hz: u32,
+    pub source_bitrate_kbps: Option<u32>,
+    pub output_sample_rate_hz: Option<u32>,
+    pub output_sample_format: Option<String>,
+    pub output_channels: Option<u16>,
+    pub resampling_active: bool,
+    pub dsp_bypassed: bool,
+    pub bit_perfect_requested: bool,
+    pub bit_perfect_intact: bool,
+    pub bit_perfect_reason: String,
+    // --- Audio Output Devices ---
+    pub active_output_device: String,
+    pub available_output_devices: Vec<String>,
+    // --- YouTube Resolver ---
+    pub active_resolver_source: Option<String>,
+    pub resolver_cached_entries: usize,
+    pub resolver_cache_hits: u64,
+    pub resolver_cache_misses: u64,
+    pub resolver_visitor_data_present: bool,
+    pub resolver_clients: Vec<ResolverClientDiag>,
+    // --- Casting & HTTP Proxy ---
+    pub cast_connected_device: Option<String>,
+    pub cast_discovered_count: usize,
+    pub cast_proxy_running: bool,
+    pub cast_proxy_port: Option<u16>,
+    pub cast_proxy_active_connections: usize,
+    pub cast_proxy_total_requests: u64,
+    pub cast_proxy_rejected_over_limit: u64,
+    pub cast_proxy_upstream_errors: u64,
+    // --- GPU & Rendering ---
+    pub gpu_quality_mode: String,
+    pub visualizer_backend: String,
+    pub visualizer_gpu_accelerated: bool,
+    pub artwork_texture_count: usize,
+    pub artwork_texture_bytes: usize,
+    // --- Storage, SQLite & Auth Security ---
+    pub db_integrity_ok: bool,
+    pub db_foreign_key_violations: usize,
+    pub offline_cached_tracks: usize,
+    pub offline_pinned_tracks: usize,
+    pub offline_bytes_used: u64,
+    pub offline_quota_bytes: u64,
+    pub auth_state: String,
+    pub keyring_backend: String,
+}
 
 /// Classifies a stream/playback failure into an actionable category and user-facing guidance.
 pub fn classify_playback_error(raw: &str) -> (&'static str, &'static str) {
@@ -188,6 +255,139 @@ pub fn format_anonymized_diagnostics(
     lines.join("\n")
 }
 
+/// Formats a comprehensive 6-subsystem anonymized Markdown diagnostic report suitable for bug
+/// reports and support tickets (all error strings and user-influenced fields pass through
+/// `redact_sensitive_text`).
+#[allow(clippy::too_many_arguments)]
+pub fn format_system_diagnostics_report(
+    app_version: &str,
+    snap: &SystemDiagnosticsSnapshot,
+    audio_quality: &str,
+    hybrid_flac: bool,
+    sponsorblock: bool,
+    remote_enabled: bool,
+    last_error: Option<&str>,
+    health: Option<&PlaybackHealthReport>,
+) -> String {
+    let mut lines = vec![
+        format!("### GlassTube System Diagnostics v{app_version} (Anonymized)"),
+        format!(
+            "- **Platform:** `{}` / `{}` (captured `{}`)",
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            snap.captured_at_utc
+        ),
+        format!(
+            "- **Audio & Signal Path:** status=`{}`, quality=`{audio_quality}`, codec=`{}`, src=`{} Hz`, out=`{} Hz ({}, {} ch)`, resampling=`{}`, dsp_bypassed=`{}`, bit_perfect=`requested:{}/intact:{}` ({})",
+            snap.playback_status,
+            snap.source_codec,
+            snap.source_sample_rate_hz,
+            snap.output_sample_rate_hz
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "n/a".into()),
+            snap.output_sample_format.as_deref().unwrap_or("n/a"),
+            snap.output_channels
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "n/a".into()),
+            snap.resampling_active,
+            snap.dsp_bypassed,
+            snap.bit_perfect_requested,
+            snap.bit_perfect_intact,
+            redact_sensitive_text(&snap.bit_perfect_reason),
+        ),
+        format!(
+            "- **Audio Devices:** active=`{}`, detected=`{}`",
+            redact_sensitive_text(&snap.active_output_device),
+            snap.available_output_devices.len()
+        ),
+        format!(
+            "- **Resolver:** active=`{}`, cache=`{} entries ({} hits / {} misses)`, visitor_data=`{}`, clients=`{}`",
+            snap.active_resolver_source.as_deref().unwrap_or("none"),
+            snap.resolver_cached_entries,
+            snap.resolver_cache_hits,
+            snap.resolver_cache_misses,
+            snap.resolver_visitor_data_present,
+            snap.resolver_clients
+                .iter()
+                .map(|c| format!(
+                    "{}({}ok/{}err{})",
+                    c.client_name,
+                    c.successes,
+                    c.failures,
+                    if c.cooldown_remaining_secs > 0 {
+                        format!("/cd:{}s", c.cooldown_remaining_secs)
+                    } else {
+                        String::new()
+                    }
+                ))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        format!(
+            "- **Casting & Proxy:** connected=`{}`, discovered=`{}`, proxy_running=`{}`, active_conns=`{}`, requests=`{}`, over_limit=`{}`, upstream_errors=`{}` (LAN IP redacted)",
+            snap.cast_connected_device.as_deref().unwrap_or("none"),
+            snap.cast_discovered_count,
+            snap.cast_proxy_running,
+            snap.cast_proxy_active_connections,
+            snap.cast_proxy_total_requests,
+            snap.cast_proxy_rejected_over_limit,
+            snap.cast_proxy_upstream_errors,
+        ),
+        format!(
+            "- **GPU & Rendering:** quality=`{}`, visualizer=`{}` (gpu=`{}`), artwork_cache=`{} textures ({:.1} MB)`",
+            snap.gpu_quality_mode,
+            snap.visualizer_backend,
+            snap.visualizer_gpu_accelerated,
+            snap.artwork_texture_count,
+            snap.artwork_texture_bytes as f64 / (1024.0 * 1024.0),
+        ),
+        format!(
+            "- **Storage, SQLite & Auth:** sqlite_integrity=`{}`, fk_violations=`{}`, offline=`{} tracks ({} pinned, {:.1}/{:.0} MB)`, auth=`{}`, keyring=`{}`, hybrid_flac=`{}`, sponsorblock=`{}`, remote=`{}` (PIN & IP redacted)",
+            if snap.db_integrity_ok {
+                "ok"
+            } else {
+                "degraded"
+            },
+            snap.db_foreign_key_violations,
+            snap.offline_cached_tracks,
+            snap.offline_pinned_tracks,
+            snap.offline_bytes_used as f64 / (1024.0 * 1024.0),
+            snap.offline_quota_bytes as f64 / (1024.0 * 1024.0),
+            snap.auth_state,
+            snap.keyring_backend,
+            hybrid_flac,
+            sponsorblock,
+            remote_enabled,
+        ),
+    ];
+
+    if let Some(err) = last_error {
+        lines.push(format!(
+            "- **Last Playback Error:** `{}`",
+            redact_sensitive_text(err)
+        ));
+    }
+
+    if let Some(h) = health {
+        lines.push(format!(
+            "- **Live Health Check ({}):** healthy=`{}`, probe=`{}`, resolver=`{}`, codec=`{}`, http=`{}`, bytes=`{}`, latency=`{} ms` — {}",
+            h.checked_at_utc,
+            h.healthy,
+            h.probe_video_id,
+            h.resolver_source.as_deref().unwrap_or("none"),
+            h.codec.as_deref().unwrap_or("none"),
+            h.http_status
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| "none".into()),
+            h.bytes_probed,
+            h.latency_ms,
+            redact_sensitive_text(&h.summary),
+        ));
+    }
+
+    lines.join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -227,5 +427,80 @@ mod tests {
         assert!(!report.contains("LEAK"));
         assert!(report.contains("https://rr1---sn.googlevideo.com/videoplayback?<redacted>"));
         assert!(report.contains("PIN & IP redacted"));
+    }
+
+    #[test]
+    fn system_diagnostics_report_covers_all_six_subsystems_without_leaking_secrets() {
+        let snap = SystemDiagnosticsSnapshot {
+            captured_at_utc: "2027-01-01T18:00:00Z".into(),
+            playback_status: "Playing".into(),
+            source_codec: "FLAC".into(),
+            source_sample_rate_hz: 96_000,
+            source_bitrate_kbps: Some(2840),
+            output_sample_rate_hz: Some(96_000),
+            output_sample_format: Some("F32".into()),
+            output_channels: Some(2),
+            resampling_active: false,
+            dsp_bypassed: true,
+            bit_perfect_requested: true,
+            bit_perfect_intact: true,
+            bit_perfect_reason: "Intact — 96.0 kHz unity gain".into(),
+            active_output_device: "Reference USB DAC".into(),
+            available_output_devices: vec!["Reference USB DAC".into(), "Speakers".into()],
+            active_resolver_source: Some("InnerTube/IOS_PRODUCER".into()),
+            resolver_cached_entries: 4,
+            resolver_cache_hits: 12,
+            resolver_cache_misses: 5,
+            resolver_visitor_data_present: true,
+            resolver_clients: vec![ResolverClientDiag {
+                client_name: "IOS_PRODUCER".into(),
+                attempts: 5,
+                successes: 5,
+                failures: 0,
+                consecutive_failures: 0,
+                cooldown_remaining_secs: 0,
+            }],
+            cast_connected_device: Some("Living Room Speaker".into()),
+            cast_discovered_count: 2,
+            cast_proxy_running: true,
+            cast_proxy_port: Some(45123),
+            cast_proxy_active_connections: 1,
+            cast_proxy_total_requests: 19,
+            cast_proxy_rejected_over_limit: 0,
+            cast_proxy_upstream_errors: 0,
+            gpu_quality_mode: "Auto".into(),
+            visualizer_backend: "GPU · Vulkan".into(),
+            visualizer_gpu_accelerated: true,
+            artwork_texture_count: 42,
+            artwork_texture_bytes: 16 * 1024 * 1024,
+            db_integrity_ok: true,
+            db_foreign_key_violations: 0,
+            offline_cached_tracks: 12,
+            offline_pinned_tracks: 8,
+            offline_bytes_used: 120 * 1024 * 1024,
+            offline_quota_bytes: 2048 * 1024 * 1024,
+            auth_state: "Signed In (2 accounts)".into(),
+            keyring_backend: "Windows Credential Manager".into(),
+        };
+
+        let md = format_system_diagnostics_report(
+            "0.5.5",
+            &snap,
+            "High",
+            true,
+            true,
+            false,
+            Some("Auth failure SAPISID=SUPERSECRET https://example.com/a?token=XYZ"),
+            None,
+        );
+        assert!(md.contains("Audio & Signal Path"));
+        assert!(md.contains("Audio Devices"));
+        assert!(md.contains("Resolver"));
+        assert!(md.contains("IOS_PRODUCER(5ok/0err)"));
+        assert!(md.contains("Casting & Proxy"));
+        assert!(md.contains("GPU & Rendering"));
+        assert!(md.contains("Storage, SQLite & Auth"));
+        assert!(!md.contains("SUPERSECRET"));
+        assert!(!md.contains("XYZ"));
     }
 }

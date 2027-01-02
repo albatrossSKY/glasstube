@@ -248,6 +248,14 @@ impl PlaybackController {
         &self.last_snapshot
     }
 
+    pub fn resolver_diagnostics(&self) -> gt_resolver::ResolverDiagnosticsSnapshot {
+        self.resolver.diagnostics_snapshot()
+    }
+
+    pub fn offline_quota_bytes(&self) -> u64 {
+        self.offline_cache.quota_bytes()
+    }
+
     pub fn current_media_item(&self) -> Option<&MediaItem> {
         self.queue.current_item().map(|q| &q.item)
     }

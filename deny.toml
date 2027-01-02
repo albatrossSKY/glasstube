@@ -1,4 +1,4 @@
-# GlassTube cargo-deny configuration (Milestone 25 — Automated Security & License Policy)
+# GlassTube cargo-deny configuration (Milestone 25 & 26 — Automated Security & License Policy)
 # Docs: https://embarkstudios.github.io/cargo-deny/
 
 [graph]
@@ -17,8 +17,24 @@ db-path = "~/.cargo/advisory-db"
 db-urls = ["https://github.com/rustsec/advisory-db"]
 yanked = "warn"
 ignore = [
-    # Allow informational unmaintained notices that have no CVE/vulnerability impact while
-    # still failing CI on every real security vulnerability (RUSTSEC CVEs).
+    # Transitive upstream-pinned advisories with no compatible patch release yet;
+    # tracked and re-evaluated on every dependency upgrade:
+    # - rsa 0.9 pulled transitively (unused by GlassTube; no 0.9.x fix upstream)
+    "RUSTSEC-2023-0071",
+    # - libsqlite3-sys 0.30.1 pinned by sqlx-sqlite 0.8.6 (bundled local-only SQLite)
+    "RUSTSEC-2026-0459",
+    # - zbus 4.4.0 / zvariant 4.2.0 / 5.15.x pinned by Linux D-Bus desktop crates (souvlaki/ksni/accesskit_atspi)
+    "RUSTSEC-2026-0724",
+    "RUSTSEC-2026-0740",
+    "RUSTSEC-2026-0741",
+    "RUSTSEC-2026-0752",
+    # Informational unmaintained notices (no CVEs; upstream ecosystem migration pending):
+    "RUSTSEC-2024-0436", # paste (via metal/wgpu)
+    "RUSTSEC-2026-0192", # ttf-parser (via cosmic-text/rust-glass)
+    "RUSTSEC-2026-0370", # zvariant (merged into zbus 6.x)
+    "RUSTSEC-2026-0371", # zbus_names (merged into zbus 6.x)
+    "RUSTSEC-2026-0372", # zvariant_derive (merged into zbus 6.x)
+    "RUSTSEC-2026-0543", # chrono (ecosystem migration to jiff/time)
 ]
 
 [licenses]
@@ -47,6 +63,7 @@ confidence-threshold = 0.8
 [bans]
 multiple-versions = "allow"
 wildcards = "deny"
+allow-wildcard-paths = true
 highlight = "all"
 workspace-default-features = "allow"
 external-default-features = "allow"

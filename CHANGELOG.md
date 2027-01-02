@@ -2,6 +2,26 @@
 
 All notable changes to **GlassTube** are documented in this file.
 
+## [0.5.5] — 2027-01-01
+
+### Added & Polished (Milestone 26 — Automated Release Consistency & System Diagnostic Dashboard)
+- **Automated Release Metadata Consistency (`gt-tests/tests/release_consistency.rs`, `.github/workflows/release.yml`)**:
+  - Added an automated workspace integration test (`release_consistency`) enforcing strict SemVer synchronization across `Cargo.toml`, `Cargo.lock`, `packaging/macos/Info.plist`, `packaging/windows/glasstube.iss`, `CHANGELOG.md`, and `README.md` on every commit and PR.
+  - Added a pre-build `verify-consistency` gate in `.github/workflows/release.yml` verifying pushed git tags (`vX.Y.Z`) match all manifests, and wired automatic extraction of the matching `CHANGELOG.md` section into GitHub Release notes (`body_path: release-notes.md`).
+- **Comprehensive 6-Subsystem Diagnostic Dashboard (`gt-core`, `gt-app`, `gt-ui`)**:
+  - Added `SystemDiagnosticsSnapshot`, `ResolverClientDiag`, `AppCommand::RefreshDiagnostics`, and `AppEvent::DiagnosticsSnapshot` collecting live telemetry across all six subsystems:
+    1. **Audio & Bit-Perfect Signal Path** (Source vs. negotiated DAC Hz/format/channels, resampling & DSP bypass state, Bit-Perfect status reason).
+    2. **Audio Output Devices** (active endpoint + enumerated OS output endpoints).
+    3. **YouTube Resolver & Fallback Chain** (active client, cache hits/misses/entries, `visitorData` status, per-client success/failure/cooldown matrix across all 6 InnerTube profiles, plus live Playback Health Check).
+    4. **Casting & `hyper` 1.x HTTP Proxy** (connected speaker/TV, discovered count, proxy port/active connections/requests/503 over-limit/upstream errors).
+    5. **GPU, Liquid Glass & Visualizer** (GPU quality profile, active Hardware GPU / Software `wgpu` / CPU visualizer backend, bounded artwork texture cache count & MB).
+    6. **Storage, SQLite & Auth Security** (`PRAGMA integrity_check` status, FK violations, offline cache usage vs. quota, anonymized auth & OS keyring store status).
+  - Upgraded **Copy Diagnostics** (`format_system_diagnostics_report`) to export the complete 6-subsystem privacy-redacted Markdown report.
+- **Security & CI Polish (`deny.toml`, `.cargo/audit.toml`, `.github/workflows/security.yml`, `gt-app/Cargo.toml`)**:
+  - Upgraded `zbus` to `5.19.3`, switched `cargo-audit` to direct CLI execution with synchronized `.cargo/audit.toml` and `deny.toml` (`allow-wildcard-paths = true`), cleared Rust 1.98 Clippy `as_chunks` lint in `cross_platform.rs`, and removed redundant `homepage.workspace` from `gt-app/Cargo.toml`.
+
+---
+
 ## [0.5.4] — 2027-01-01
 
 ### Hardened (Milestone 25 — Cross-Platform Testing Matrix & Automated Security Checks)

@@ -711,16 +711,25 @@ pub(crate) fn show_settings_page(app: &mut GlassTubeApp, ui: &mut Ui) {
 
     ui.space(14.0);
 
-    section(ui, "Playback Health & Diagnostics", |ui| {
+    section(ui, "Diagnostic Dashboard & System Health", |ui| {
         ui.caption(
-            "Tests live YouTube stream resolution, HTTP Range delivery, and audio container headers so YouTube API changes are caught early.",
+            "Real-time telemetry across Audio Signal Path, Output Devices, YouTube Resolver, Casting HTTP Proxy, GPU/Visualizer, and SQLite/Auth Storage.",
         );
         ui.space(8.0);
         ui.horizontal(|ui| {
+            if app.diagnostics_loading {
+                ui.spinner();
+                ui.space(6.0);
+                ui.caption("Collecting system diagnostics…");
+            } else if ui.button("Refresh Dashboard").clicked() {
+                app.diagnostics_loading = true;
+                app.send_command(AppCommand::RefreshDiagnostics);
+            }
+            ui.space(8.0);
             if app.playback_health_loading {
                 ui.spinner();
                 ui.space(6.0);
-                ui.caption("Probing live YouTube audio stream…");
+                ui.caption("Probing YouTube stream…");
             } else if ui.prominent_button("Run Playback Health Check").clicked() {
                 app.playback_health_loading = true;
                 app.send_command(AppCommand::RunPlaybackHealthCheck);
@@ -736,12 +745,187 @@ pub(crate) fn show_settings_page(app: &mut GlassTubeApp, ui: &mut Ui) {
             }
         });
 
+        if let Some(snap) = app.system_diagnostics.clone() {
+            ui.space(10.0);
+
+            // 1. Audio & Bit-Perfect Signal Path
+            ui.card(|ui| {
+                ui.strong("Audio Engine & Bit-Perfect Signal Path");
+                let out_sr = snap
+                    .output_sample_rate_hz
+                    .map(|hz| format!("{:.1} kHz", hz as f32 / 1000.0))
+                    .unwrap_or_else(|| "n/a".into());
+                let out_fmt = snap.output_sample_format.as_deref().unwrap_or("n/a");
+                let out_ch = snap
+                    .output_channels
+                    .map(|c| format!("{c} ch"))
+                    .unwrap_or_else(|| "n/a".into());
+                ui.caption(&format!(
+                    "State: {}  •  Source: {} ({:.1} kHz)  →  DAC: {out_sr} ({out_fmt}, {out_ch})",
+                    snap.playback_status,
+                    snap.source_codec,
+                    snap.source_sample_rate_hz as f32 / 1000.0,
+                ));
+                ui.caption(&format!(
+                    "Bit-Perfect: {}  •  Resampling: {}  •  DSP Bypassed: {}",
+                    if snap.bit_perfect_intact {
+                        "Intact"
+                    } else if snap.bit_perfect_requested {
+                        "Not Intact"
+                    } else {
+                        "Off"
+                    },
+                    if snap.resampling_active {
+                        "Active"
+                    } else {
+                        "Bypassed (1:1)"
+                    },
+                    if snap.dsp_bypassed { "Yes" } else { "No" },
+                ));
+                if !snap.bit_perfect_reason.is_empty() {
+                    ui.caption(&snap.bit_perfect_reason);
+                }
+            });
+
+            ui.space(8.0);
+
+            // 2. Audio Output Devices
+            ui.card(|ui| {
+                ui.strong("Audio Output Devices");
+                ui.caption(&format!(
+                    "Active: {}  •  Detected OS Endpoints: {}",
+                    snap.active_output_device,
+                    snap.available_output_devices.len()
+                ));
+                if !snap.available_output_devices.is_empty() {
+                    let preview: Vec<&str> = snap
+                        .available_output_devices
+                        .iter()
+                        .take(4)
+                        .map(String::as_str)
+                        .collect();
+                    let extra = snap.available_output_devices.len().saturating_sub(4);
+                    let suffix = if extra > 0 {
+                        format!(" (+{extra} more)")
+                    } else {
+                        String::new()
+                    };
+                    ui.caption(&format!("Endpoints: {}{suffix}", preview.join("  ·  ")));
+                }
+            });
+
+            ui.space(8.0);
+
+            // 3. YouTube Resolver Health Matrix
+            ui.card(|ui| {
+                ui.strong("YouTube Resolver & Fallback Chain");
+                ui.caption(&format!(
+                    "Active Client: {}  •  Cache: {} entries ({} hits / {} misses)  •  visitorData: {}",
+                    snap.active_resolver_source.as_deref().unwrap_or("Idle"),
+                    snap.resolver_cached_entries,
+                    snap.resolver_cache_hits,
+                    snap.resolver_cache_misses,
+                    if snap.resolver_visitor_data_present {
+                        "Cached"
+                    } else {
+                        "Not yet fetched"
+                    },
+                ));
+                if !snap.resolver_clients.is_empty() {
+                    let summary: Vec<String> = snap
+                        .resolver_clients
+                        .iter()
+                        .map(|c| {
+                            if c.cooldown_remaining_secs > 0 {
+                                format!("{} ({}✓/{}✗ cooldown)", c.client_name, c.successes, c.failures)
+                            } else {
+                                format!("{} ({}✓/{}✗)", c.client_name, c.successes, c.failures)
+                            }
+                        })
+                        .collect();
+                    ui.caption(&summary.join("  ·  "));
+                }
+            });
+
+            ui.space(8.0);
+
+            // 4. Casting & hyper 1.x HTTP Proxy
+            ui.card(|ui| {
+                ui.strong("Casting & Local HTTP Media Proxy");
+                ui.caption(&format!(
+                    "Active Target: {}  •  Discovered Speakers/TVs: {}  •  Proxy: {}",
+                    snap.cast_connected_device.as_deref().unwrap_or("None"),
+                    snap.cast_discovered_count,
+                    if snap.cast_proxy_running {
+                        snap.cast_proxy_port
+                            .map(|p| format!("Running (port {p})"))
+                            .unwrap_or_else(|| "Running".into())
+                    } else {
+                        "Stopped".into()
+                    },
+                ));
+                ui.caption(&format!(
+                    "Active Conns: {}  •  Total Requests: {}  •  Over-Limit 503s: {}  •  Upstream Errors: {}",
+                    snap.cast_proxy_active_connections,
+                    snap.cast_proxy_total_requests,
+                    snap.cast_proxy_rejected_over_limit,
+                    snap.cast_proxy_upstream_errors,
+                ));
+            });
+
+            ui.space(8.0);
+
+            // 5. GPU & Visualizer Rendering
+            ui.card(|ui| {
+                ui.strong("GPU, Liquid Glass & Visualizer");
+                let tex_mb = snap.artwork_texture_bytes as f64 / (1024.0 * 1024.0);
+                ui.caption(&format!(
+                    "Liquid Glass Profile: {}  •  Visualizer: {} ({})",
+                    snap.gpu_quality_mode,
+                    snap.visualizer_backend,
+                    if snap.visualizer_gpu_accelerated {
+                        "Hardware / wgpu"
+                    } else {
+                        "CPU Fallback"
+                    },
+                ));
+                ui.caption(&format!(
+                    "Artwork Texture Cache: {} textures ({tex_mb:.1} MB, bounded LRU)",
+                    snap.artwork_texture_count
+                ));
+            });
+
+            ui.space(8.0);
+
+            // 6. Storage, SQLite & Auth Security
+            ui.card(|ui| {
+                ui.strong("SQLite Storage, Offline Cache & Auth Security");
+                let used_mb = snap.offline_bytes_used as f64 / (1024.0 * 1024.0);
+                let quota_mb = snap.offline_quota_bytes as f64 / (1024.0 * 1024.0);
+                ui.caption(&format!(
+                    "SQLite Integrity: {} ({} FK issues)  •  Offline Cache: {} tracks ({} pinned, {used_mb:.1}/{quota_mb:.0} MB)",
+                    if snap.db_integrity_ok {
+                        "Verified OK"
+                    } else {
+                        "Degraded / Unavailable"
+                    },
+                    snap.db_foreign_key_violations,
+                    snap.offline_cached_tracks,
+                    snap.offline_pinned_tracks,
+                ));
+                ui.caption(&format!(
+                    "Auth: {}  •  Credential Store: {}  •  Snapshot: {}",
+                    snap.auth_state, snap.keyring_backend, snap.captured_at_utc,
+                ));
+            });
+        }
+
         if let Some(report) = &app.playback_health {
             ui.space(8.0);
             let status_prefix = if report.healthy {
-                "Status: Healthy"
+                "Live Probe Status: Healthy"
             } else {
-                "Status: Degraded / Action Needed"
+                "Live Probe Status: Degraded / Action Needed"
             };
             ui.strong(&format!("{status_prefix} ({} ms)", report.latency_ms));
             ui.caption(&report.summary);

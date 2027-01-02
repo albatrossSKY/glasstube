@@ -632,7 +632,7 @@ fn cross_platform_paths_deeplinks_icons_and_single_instance() {
     let (tw, th, tray_rgba) = gt_platform::glasstube_icon_rgba(32);
     assert_eq!((tw, th), (32, 32));
     assert_eq!(tray_rgba.len(), 32 * 32 * 4);
-    assert!(tray_rgba.chunks_exact(4).any(|px| px[3] > 200));
+    assert!(tray_rgba.as_chunks::<4>().0.iter().any(|px| px[3] > 200));
 
     let (ww, wh, win_rgba) = gt_platform::glasstube_icon_rgba(64);
     assert_eq!((ww, wh), (64, 64));

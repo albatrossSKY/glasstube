@@ -2220,3 +2220,123 @@ async fn milestone24_bit_perfect_signal_path_and_offline_db_recovery_e2e() {
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
+
+#[test]
+fn milestone26_diagnostic_dashboard_renders_all_subsystems_and_settles() {
+    let (cmd_tx, cmd_rx) = mpsc::channel::<AppCommand>();
+    let (ev_tx, ev_rx) = mpsc::channel::<AppEvent>();
+    let waker: SharedWaker = Arc::new(Mutex::new(None));
+
+    let mut app = GlassTubeApp::new(
+        AppConfig::default(),
+        None,
+        AuthStatus::GuestPreview,
+        cmd_tx,
+        ev_rx,
+        waker,
+    );
+    let mut ctx = Context::new();
+    app.setup(&mut ctx);
+    let frame = FrameInfo::default();
+
+    // Navigating to Settings automatically triggers AppCommand::RefreshDiagnostics.
+    app.navigate_to(NavSection::Settings);
+    let mut requested_refresh = false;
+    while let Ok(cmd) = cmd_rx.try_recv() {
+        if matches!(cmd, AppCommand::RefreshDiagnostics) {
+            requested_refresh = true;
+        }
+    }
+    assert!(
+        requested_refresh,
+        "Settings navigation should automatically trigger RefreshDiagnostics"
+    );
+
+    // Feed a populated 6-subsystem SystemDiagnosticsSnapshot from the backend.
+    let snap = gt_core::SystemDiagnosticsSnapshot {
+        captured_at_utc: "2027-01-01T18:00:00Z".into(),
+        playback_status: "Playing".into(),
+        source_codec: "FLAC".into(),
+        source_sample_rate_hz: 96_000,
+        source_bitrate_kbps: Some(2840),
+        output_sample_rate_hz: Some(96_000),
+        output_sample_format: Some("F32".into()),
+        output_channels: Some(2),
+        resampling_active: false,
+        dsp_bypassed: true,
+        bit_perfect_requested: true,
+        bit_perfect_intact: true,
+        bit_perfect_reason: "Intact — 96.0 kHz unity gain (WASAPI Direct)".into(),
+        active_output_device: "Reference USB DAC".into(),
+        available_output_devices: vec!["Reference USB DAC".into(), "Studio Monitors".into()],
+        active_resolver_source: Some("InnerTube/IOS_PRODUCER".into()),
+        resolver_cached_entries: 6,
+        resolver_cache_hits: 14,
+        resolver_cache_misses: 4,
+        resolver_visitor_data_present: true,
+        resolver_clients: vec![
+            gt_core::ResolverClientDiag {
+                client_name: "IOS_PRODUCER".into(),
+                attempts: 4,
+                successes: 4,
+                failures: 0,
+                consecutive_failures: 0,
+                cooldown_remaining_secs: 0,
+            },
+            gt_core::ResolverClientDiag {
+                client_name: "ANDROID_VR".into(),
+                attempts: 2,
+                successes: 1,
+                failures: 1,
+                consecutive_failures: 0,
+                cooldown_remaining_secs: 0,
+            },
+        ],
+        cast_connected_device: Some("Living Room Nest Audio".into()),
+        cast_discovered_count: 3,
+        cast_proxy_running: true,
+        cast_proxy_port: Some(41234),
+        cast_proxy_active_connections: 1,
+        cast_proxy_total_requests: 28,
+        cast_proxy_rejected_over_limit: 0,
+        cast_proxy_upstream_errors: 0,
+        gpu_quality_mode: String::new(),
+        visualizer_backend: String::new(),
+        visualizer_gpu_accelerated: false,
+        artwork_texture_count: 0,
+        artwork_texture_bytes: 0,
+        db_integrity_ok: true,
+        db_foreign_key_violations: 0,
+        offline_cached_tracks: 18,
+        offline_pinned_tracks: 12,
+        offline_bytes_used: 256 * 1024 * 1024,
+        offline_quota_bytes: 2048 * 1024 * 1024,
+        auth_state: "Signed In (2 account(s))".into(),
+        keyring_backend: "Windows Credential Manager".into(),
+    };
+    ev_tx
+        .send(AppEvent::DiagnosticsSnapshot(Box::new(snap)))
+        .unwrap();
+
+    // Render and confirm layout settles cleanly at both desktop and narrow sizes!
+    for (w, h) in [(1360.0, 860.0), (860.0, 560.0)] {
+        let mut t = 0.0_f64;
+        for _ in 0..8 {
+            t += 0.016;
+            ctx.begin_frame(vec2(w, h), 1.0, t, &[]);
+            app.update(&mut ctx, &frame);
+            ctx.end_frame();
+        }
+        assert!(
+            !ctx.wants_relayout(),
+            "Diagnostic Dashboard failed to settle at {w}x{h}"
+        );
+    }
+
+    let stored = app
+        .system_diagnostics
+        .as_ref()
+        .expect("system diagnostics stored");
+    assert!(!stored.gpu_quality_mode.is_empty());
+    assert!(!stored.visualizer_backend.is_empty());
+}

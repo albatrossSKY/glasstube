@@ -51,6 +51,20 @@ impl Default for VisualizerStudioState {
 }
 
 impl VisualizerStudioState {
+    /// Returns `(backend_label, is_gpu_accelerated)` for the System Diagnostic Dashboard.
+    pub fn backend_diagnostics(&self) -> (String, bool) {
+        if let Some(eng) = &self.engine {
+            (eng.backend_label().to_string(), eng.is_gpu_backend())
+        } else if self.prefer_cpu {
+            ("CPU Fallback (forced)".to_string(), false)
+        } else {
+            (
+                "Auto GPU/Software (lazy until Visualizer opened)".to_string(),
+                true,
+            )
+        }
+    }
+
     /// Releases cached `rust-glass` GPU texture handles after a graphics device reset.
     pub fn on_images_lost(&mut self) {
         self.frame_image_id = None;

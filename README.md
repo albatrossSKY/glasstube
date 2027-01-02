@@ -23,7 +23,13 @@
 
 ---
 
-## What's New in v0.5.4
+## What's New in v0.5.5
+
+- **Comprehensive 6-Subsystem Diagnostic Dashboard (`gt-core`, `gt-app`, `gt-ui`)**: Upgraded **Settings → Diagnostics** into a live System Health Dashboard reporting **Audio & Bit-Perfect Signal Path** (Source → DAC Hz/format/channels, resampling & DSP bypass), **Audio Output Devices**, **YouTube Resolver Client Matrix** (per-client hits/failures/cooldowns + live probe), **Casting & `hyper` 1.x HTTP Proxy** metrics, **GPU/Visualizer Backend & Artwork Cache**, and **SQLite Integrity / Offline Storage / Auth Security** — all exportable via one-click anonymized **Copy Diagnostics**.
+- **Automated Release Consistency (`release_consistency.rs`, `release.yml`)**: Enforces lockstep version synchronization across `Cargo.toml`, `Cargo.lock`, `Info.plist`, `glasstube.iss`, `CHANGELOG.md`, `README.md`, and git tags in CI, and automatically publishes exact `CHANGELOG.md` release notes on every GitHub Release.
+- **Security & CI Polish**: Patched `zbus` to `5.19.3`, synchronized `deny.toml` + `.cargo/audit.toml` for clean automated `cargo-audit` & `cargo-deny` runs, and cleared Rust 1.98 Clippy lints.
+
+## Highlights from v0.5.4
 
 - **Cross-Platform Verification Suite & 3-Tier GPU Fallback (`gt-visualizer`, `gt-tests`, CI)**: Added a 3-tier visualizer fallback (`Hardware GPU → Software wgpu [WARP / lavapipe] → CPU Fallback`) and a dedicated **`cross_platform`** test matrix verified on Windows, Linux, and macOS (`macos-15`) covering playback, device switching, casting, authentication, GPU fallback, icons, deep links, and single-instance IPC.
 - **Automated Security Pipeline & Adversarial Parser Fuzzing (`security.yml`, `deny.toml`, `.gitleaks.toml`, `security_fuzz.rs`)**: Added continuous & weekly **`cargo-audit`** (RustSec), **`cargo-deny`** (strict OSI license & crates.io policy), **`gitleaks`** secret scanning, and deterministic fuzz/property tests across 14+ untrusted-input parsers — catching and fixing RFC 6265 `Set-Cookie` token validation, interior `..` filename sanitization, and `__Secure-3PAPISID`/`SAPISIDHASH` diagnostic redaction.

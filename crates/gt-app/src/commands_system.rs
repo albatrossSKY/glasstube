@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use gt_core::{
     AppCommand, AppEvent, DeepLinkAction, IntegrationStatus, MediaItem, MediaKind,
-    RemoteServerStatus,
+    RemoteServerStatus, ResolverClientDiag, SystemDiagnosticsSnapshot,
 };
 use gt_integrations::{DEFAULT_RELEASE_REPO, RemoteServerHandle, check_github_release};
 use gt_platform::{parse_deep_link, register_url_scheme};
@@ -258,6 +258,115 @@ impl BackendState {
                         AppEvent::CastStateUpdated(state),
                     );
                 }
+                false
+            }
+            AppCommand::RefreshDiagnostics => {
+                let pb = self.playback.current_snapshot().clone();
+                let res_diag = self.playback.resolver_diagnostics();
+                let quota_bytes = self.playback.offline_quota_bytes();
+                let cast_state = self.cast_mgr.state();
+                let proxy_diag = self.cast_mgr.proxy_diagnostics();
+                let available_devices = gt_output::list_output_devices();
+                let auth_state = match &self.current_session {
+                    Some(sess) => format!("Signed In ({} account(s))", sess.accounts.len().max(1)),
+                    None => "Guest Preview / Signed Out".to_string(),
+                };
+                let keyring_backend = self.backend_name.clone();
+                let db_opt = self.db.clone();
+                let tx = self.event_tx.clone();
+                let wk = Arc::clone(&self.waker);
+
+                tokio::spawn(async move {
+                    let (db_ok, fk_violations, cached_tracks, pinned_tracks, offline_bytes) =
+                        if let Some(db) = &db_opt {
+                            let health = db.verify_integrity().await.ok();
+                            let entries = db.list_offline_entries().await.unwrap_or_default();
+                            let pinned = entries.iter().filter(|e| e.pinned).count();
+                            let used: u64 = entries.iter().map(|e| e.size_bytes).sum();
+                            (
+                                health.as_ref().is_some_and(|h| h.integrity_ok),
+                                health.map(|h| h.foreign_key_violations).unwrap_or(0),
+                                entries.len(),
+                                pinned,
+                                used,
+                            )
+                        } else {
+                            (false, 0, 0, 0, 0)
+                        };
+
+                    let snap = SystemDiagnosticsSnapshot {
+                        captured_at_utc: chrono::Utc::now().to_rfc3339(),
+                        playback_status: format!("{:?}", pb.status),
+                        source_codec: pb.signal_path.codec.clone(),
+                        source_sample_rate_hz: pb.signal_path.sample_rate_hz,
+                        source_bitrate_kbps: pb.signal_path.bitrate_kbps,
+                        output_sample_rate_hz: pb.signal_path.output_sample_rate_hz,
+                        output_sample_format: pb.signal_path.output_sample_format.clone(),
+                        output_channels: pb.signal_path.output_channels,
+                        resampling_active: pb.signal_path.resampling_active,
+                        dsp_bypassed: pb.signal_path.dsp_bypassed,
+                        bit_perfect_requested: pb.bit_perfect_status.requested,
+                        bit_perfect_intact: pb.bit_perfect_status.intact,
+                        bit_perfect_reason: pb.bit_perfect_status.reason.clone(),
+                        active_output_device: pb
+                            .output_device
+                            .clone()
+                            .unwrap_or_else(|| "System Default (Idle)".into()),
+                        available_output_devices: available_devices,
+                        active_resolver_source: pb.resolver_source.clone(),
+                        resolver_cached_entries: res_diag.cached_entries,
+                        resolver_cache_hits: res_diag.cache_hits,
+                        resolver_cache_misses: res_diag.cache_misses,
+                        resolver_visitor_data_present: res_diag.visitor_data_present,
+                        resolver_clients: res_diag
+                            .clients
+                            .into_iter()
+                            .map(|c| ResolverClientDiag {
+                                client_name: c.label,
+                                attempts: c.successes + c.failures,
+                                successes: c.successes,
+                                failures: c.failures,
+                                consecutive_failures: c.consecutive_failures,
+                                cooldown_remaining_secs: if c.in_cooldown { 60 } else { 0 },
+                            })
+                            .collect(),
+                        cast_connected_device: cast_state.active_device.map(|d| d.name),
+                        cast_discovered_count: cast_state.devices.len(),
+                        cast_proxy_running: proxy_diag.is_some(),
+                        cast_proxy_port: proxy_diag.as_ref().map(|d| d.port),
+                        cast_proxy_active_connections: proxy_diag
+                            .as_ref()
+                            .map(|d| d.active_connections)
+                            .unwrap_or(0),
+                        cast_proxy_total_requests: proxy_diag
+                            .as_ref()
+                            .map(|d| d.total_requests)
+                            .unwrap_or(0),
+                        cast_proxy_rejected_over_limit: proxy_diag
+                            .as_ref()
+                            .map(|d| d.rejected_over_limit)
+                            .unwrap_or(0),
+                        cast_proxy_upstream_errors: proxy_diag
+                            .as_ref()
+                            .map(|d| d.upstream_errors)
+                            .unwrap_or(0),
+                        // UI populates live GPU/Visualizer/Artwork cache telemetry upon receipt.
+                        gpu_quality_mode: String::new(),
+                        visualizer_backend: String::new(),
+                        visualizer_gpu_accelerated: false,
+                        artwork_texture_count: 0,
+                        artwork_texture_bytes: 0,
+                        db_integrity_ok: db_ok,
+                        db_foreign_key_violations: fk_violations,
+                        offline_cached_tracks: cached_tracks,
+                        offline_pinned_tracks: pinned_tracks,
+                        offline_bytes_used: offline_bytes,
+                        offline_quota_bytes: quota_bytes,
+                        auth_state,
+                        keyring_backend,
+                    };
+                    emit(&tx, &wk, AppEvent::DiagnosticsSnapshot(Box::new(snap)));
+                });
                 false
             }
             other => self.handle_system_or_playback_inner(other).await,

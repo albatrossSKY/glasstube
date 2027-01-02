@@ -10,8 +10,34 @@ permissions:
   contents: write
 
 jobs:
+  verify-consistency:
+    name: Verify Release Metadata Consistency
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify Tag, Cargo.toml, Packaging, CHANGELOG & README Match
+        run: |
+          set -euo pipefail
+          WS_VER="$(awk -F'"' '/^\[workspace\.package\]/{f=1;next} /^\[/{f=0} f && /^version[[:space:]]*=/{print $2; exit}' Cargo.toml)"
+          echo "Workspace version: $WS_VER"
+          if [[ "${GITHUB_REF_NAME}" == v* ]]; then
+            TAG_VER="${GITHUB_REF_NAME#v}"
+            if [[ "$TAG_VER" != "$WS_VER" ]]; then
+              echo "::error::Git tag '$GITHUB_REF_NAME' does not match Cargo.toml version '$WS_VER'"
+              exit 1
+            fi
+          fi
+          grep -q "<string>${WS_VER}</string>" packaging/macos/Info.plist
+          grep -q "#define MyAppVersion \"${WS_VER}\"" packaging/windows/glasstube.iss
+          grep -q "^## \[${WS_VER}\]" CHANGELOG.md
+          grep -q "^## What's New in v${WS_VER}" README.md
+          echo "All release metadata files are synchronized at v${WS_VER}."
+
   build:
     name: Package (${{ matrix.artifact }})
+    needs: verify-consistency
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -197,10 +223,25 @@ jobs:
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/v')
     steps:
+      - uses: actions/checkout@v4
+
       - uses: actions/download-artifact@v4
         with:
           path: release-files
           merge-multiple: true
+
+      - name: Extract synchronized release notes from CHANGELOG.md
+        run: |
+          set -euo pipefail
+          VER="${GITHUB_REF_NAME#v}"
+          awk -v ver="$VER" '
+            $0 ~ "^## \\[" ver "\\]" { printing=1; next }
+            printing && ($0 ~ "^## \\[" || $0 == "---") { exit }
+            printing { print }
+          ' CHANGELOG.md > release-notes.md
+          if [[ ! -s release-notes.md ]]; then
+            echo "GlassTube v${VER}" > release-notes.md
+          fi
 
       - name: Generate SHA256SUMS.txt
         working-directory: release-files
@@ -210,4 +251,5 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: release-files/*
+          body_path: release-notes.md
           generate_release_notes: true

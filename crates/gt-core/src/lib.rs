@@ -21,7 +21,8 @@ pub use catalog::{
     PlaylistPrivacy, SearchFilter, SearchPage, Shelf, ShelfLayout,
 };
 pub use diagnostics::{
-    classify_playback_error, format_anonymized_diagnostics, redact_sensitive_text,
+    ResolverClientDiag, SystemDiagnosticsSnapshot, classify_playback_error,
+    format_anonymized_diagnostics, format_system_diagnostics_report, redact_sensitive_text,
 };
 pub use discovery::{
     DISCOVERY_GENRES, DiscoveryHubData, DiscoveryPlaylist, DiscoveryTrack, GenreExplorationResult,
